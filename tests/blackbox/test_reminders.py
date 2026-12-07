@@ -1,0 +1,115 @@
+"""Reminder events (contract section 12). Real-time tests: each takes 1-4 minutes."""
+import time
+import unittest
+from datetime import datetime, timedelta, timezone
+
+from lib import (Receiver, account_id, call1, ce_script, event, new_calendar, payload, set_events, signature_ok,
+                 token, uid)
+
+
+def iso(dt):
+    return dt.strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def alert(action, when):
+    return {"@type": "Alert", "action": action, "trigger": {"@type": "AbsoluteTrigger", "when": iso(when) + "Z"}}
+
+
+def reminder_event(tok, acct, cal, alerts, title=None):
+    """Event in UTC starting 10 minutes from now with the given alerts; returns (uid, event id)."""
+    u = uid()
+    start = datetime.now(timezone.utc) + timedelta(minutes=10)
+    r = set_events(tok, acct, create={"e": event(u, title or u, iso(start), cal, tz="UTC", alerts=alerts)})
+    assert "e" in r.get("created", {}), r
+    return u, r["created"]["e"]["id"]
+
+
+def fresh():
+    tok = token("alice")
+    acct = account_id(tok)
+    return tok, acct, new_calendar(tok, acct)
+
+
+class Reminders(unittest.TestCase):
+    def setUp(self):
+        self.hook = None
+
+    def tearDown(self):
+        if self.hook:
+            self.hook.close()
+
+    def receiver(self, *statuses):
+        self.hook = Receiver(statuses or (200,))
+        return self.hook
+
+    def test_15_email_alert_posts_once_display_does_not(self):
+        """Section 12: an email alert ~90 s ahead gives exactly one signed POST with the contract body;
+        a display alert on the same event gives none."""
+        hook = self.receiver()
+        tok, acct, cal = fresh()
+        when = datetime.now(timezone.utc) + timedelta(seconds=90)
+        u, eid = reminder_event(tok, acct, cal, {"mail": alert("email", when), "disp": alert("display", when)})
+        self.assertTrue(hook.wait(1, 200), "no reminder POST within 200 s")
+        time.sleep(30)  # any duplicate or display POST would show up here
+        self.assertEqual(len(hook.posts), 1)
+        headers, body = hook.posts[0]
+        self.assertTrue(signature_ok(headers, body))
+        self.assertTrue(headers.get("Content-Type", "").startswith("application/json"))
+        m = hook.bodies()[0]
+        self.assertEqual(m["schema"], "epchronos.calendar.reminder/1")
+        self.assertRegex(m["id"], r"^[0-9a-f]{64}$")
+        self.assertEqual(m["tenant"], "t101.epchronos")
+        self.assertEqual(m["recipient"], {"accountId": acct, "subject": payload(tok)["sub"]})
+        self.assertEqual((m["calendarEvent"]["id"], m["calendarEvent"]["uid"], m["calendarEvent"]["title"]), (eid, u, u))
+        self.assertEqual(m["alert"]["id"], "mail")
+        self.assertIsNone(m["occurrence"]["recurrenceId"])
+        self.assertEqual(m["occurrence"]["timeZone"], "UTC")
+        self.assertEqual(m["scheduledAt"], iso(when) + "Z")
+        self.assertRegex(m["firedAt"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+
+    def test_16_retry_redelivers_same_id(self):
+        """Section 12: after a 500 the same reminder id is redelivered and accepted with 200."""
+        hook = self.receiver(500, 200)
+        tok, acct, cal = fresh()
+        reminder_event(tok, acct, cal, {"mail": alert("email", datetime.now(timezone.utc) + timedelta(seconds=45))})
+        self.assertTrue(hook.wait(2, 300), "no redelivery after the 500 (got %d POSTs)" % len(hook.posts))
+        ids = [m["id"] for m in hook.bodies()[:2]]
+        self.assertEqual(ids[0], ids[1])
+        self.assertTrue(all(signature_ok(h, b) for h, b in hook.posts[:2]))
+
+    def test_17_removed_or_acknowledged_alert_does_not_fire(self):
+        """Section 12: removing an alert, or acknowledging it, cancels the reminder without deleting the event.
+        A third, untouched event proves delivery works."""
+        hook = self.receiver()
+        tok, acct, cal = fresh()
+        when = datetime.now(timezone.utc) + timedelta(seconds=75)
+        u1, e1 = reminder_event(tok, acct, cal, {"a": alert("email", when)})
+        u2, e2 = reminder_event(tok, acct, cal, {"a": alert("email", when)})
+        u3, e3 = reminder_event(tok, acct, cal, {"a": alert("email", when)})
+        r = set_events(tok, acct, update={
+            e1: {"alerts/a": None},
+            e2: {"alerts/a/acknowledged": iso(datetime.now(timezone.utc)) + "Z"}})
+        self.assertEqual(sorted(r.get("updated", {})), sorted([e1, e2]), r)
+        self.assertTrue(hook.wait(1, 200), "control reminder never arrived")
+        time.sleep(30)
+        self.assertEqual([m["calendarEvent"]["uid"] for m in hook.bodies()], [u3])
+        got = call1(tok, "CalendarEvent/get", {"accountId": acct, "ids": [e1, e2], "properties": ["uid"]})
+        self.assertEqual(sorted(e["uid"] for e in got["list"]), sorted([u1, u2]))
+
+    def test_18_restart_recovery(self):
+        """Section 12: CE stopped before the alarm and started after it still delivers the reminder."""
+        hook = self.receiver()
+        tok, acct, cal = fresh()
+        when = datetime.now(timezone.utc) + timedelta(seconds=60)
+        u, _ = reminder_event(tok, acct, cal, {"mail": alert("email", when)})
+        ce_script("down.sh")
+        time.sleep(max(0, (when - datetime.now(timezone.utc)).total_seconds()) + 10)
+        self.assertEqual(hook.posts, [])
+        ce_script("up.sh")
+        self.assertTrue(hook.wait(1, 180), "no reminder after restart")
+        self.assertEqual(hook.bodies()[0]["calendarEvent"]["uid"], u)
+        self.assertTrue(signature_ok(*hook.posts[0]))
+
+
+if __name__ == "__main__":
+    unittest.main()

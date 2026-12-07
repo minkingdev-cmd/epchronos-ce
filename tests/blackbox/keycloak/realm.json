@@ -1,0 +1,278 @@
+{
+ "realm": "epchronos-test",
+ "enabled": true,
+ "sslRequired": "none",
+ "accessTokenLifespan": 300,
+ "loginWithEmailAllowed": false,
+ "clientScopes": [
+  {
+   "name": "basic",
+   "protocol": "openid-connect",
+   "attributes": {
+    "include.in.token.scope": "false",
+    "display.on.consent.screen": "false"
+   },
+   "protocolMappers": [
+    {
+     "name": "sub",
+     "protocol": "openid-connect",
+     "protocolMapper": "oidc-sub-mapper",
+     "config": {
+      "access.token.claim": "true",
+      "introspection.token.claim": "true"
+     }
+    }
+   ]
+  },
+  {
+   "name": "profile",
+   "protocol": "openid-connect",
+   "attributes": {
+    "include.in.token.scope": "true",
+    "display.on.consent.screen": "false"
+   },
+   "protocolMappers": [
+    {
+     "name": "full name",
+     "protocol": "openid-connect",
+     "protocolMapper": "oidc-full-name-mapper",
+     "config": {
+      "id.token.claim": "true",
+      "access.token.claim": "true",
+      "introspection.token.claim": "true"
+     }
+    },
+    {
+     "name": "preferred_username",
+     "protocol": "openid-connect",
+     "protocolMapper": "oidc-usermodel-attribute-mapper",
+     "config": {
+      "user.attribute": "username",
+      "claim.name": "preferred_username",
+      "jsonType.label": "String",
+      "id.token.claim": "false",
+      "access.token.claim": "true",
+      "userinfo.token.claim": "false",
+      "introspection.token.claim": "true"
+     }
+    }
+   ]
+  },
+  {
+   "name": "email",
+   "protocol": "openid-connect",
+   "attributes": {
+    "include.in.token.scope": "true",
+    "display.on.consent.screen": "false"
+   },
+   "protocolMappers": [
+    {
+     "name": "email",
+     "protocol": "openid-connect",
+     "protocolMapper": "oidc-usermodel-attribute-mapper",
+     "config": {
+      "user.attribute": "email",
+      "claim.name": "email",
+      "jsonType.label": "String",
+      "id.token.claim": "false",
+      "access.token.claim": "true",
+      "userinfo.token.claim": "false",
+      "introspection.token.claim": "true"
+     }
+    }
+   ]
+  },
+  {
+   "name": "epchronos-tid",
+   "protocol": "openid-connect",
+   "attributes": {
+    "include.in.token.scope": "false",
+    "display.on.consent.screen": "false"
+   },
+   "protocolMappers": [
+    {
+     "name": "tid",
+     "protocol": "openid-connect",
+     "protocolMapper": "oidc-usermodel-attribute-mapper",
+     "config": {
+      "user.attribute": "tid",
+      "claim.name": "tid",
+      "jsonType.label": "long",
+      "id.token.claim": "false",
+      "access.token.claim": "true",
+      "userinfo.token.claim": "false",
+      "introspection.token.claim": "true"
+     }
+    }
+   ]
+  },
+  {
+   "name": "urn:ietf:params:oauth:scope:calendars",
+   "protocol": "openid-connect",
+   "attributes": {
+    "include.in.token.scope": "true",
+    "display.on.consent.screen": "false"
+   },
+   "protocolMappers": []
+  }
+ ],
+ "defaultDefaultClientScopes": [
+  "basic",
+  "profile",
+  "email"
+ ],
+ "clients": [
+  {
+   "clientId": "ce-test",
+   "enabled": true,
+   "publicClient": true,
+   "directAccessGrantsEnabled": true,
+   "standardFlowEnabled": false,
+   "protocol": "openid-connect",
+   "fullScopeAllowed": false,
+   "defaultClientScopes": [
+    "basic",
+    "profile",
+    "email",
+    "epchronos-tid",
+    "urn:ietf:params:oauth:scope:calendars"
+   ],
+   "optionalClientScopes": [],
+   "protocolMappers": [
+    {
+     "name": "epchronos-ce-audience",
+     "protocol": "openid-connect",
+     "protocolMapper": "oidc-audience-mapper",
+     "config": {
+      "included.custom.audience": "epchronos-ce",
+      "id.token.claim": "false",
+      "access.token.claim": "true",
+      "introspection.token.claim": "true"
+     }
+    }
+   ]
+  },
+  {
+   "clientId": "wrong-aud",
+   "enabled": true,
+   "publicClient": true,
+   "directAccessGrantsEnabled": true,
+   "standardFlowEnabled": false,
+   "protocol": "openid-connect",
+   "fullScopeAllowed": false,
+   "defaultClientScopes": [
+    "basic",
+    "profile",
+    "email",
+    "epchronos-tid",
+    "urn:ietf:params:oauth:scope:calendars"
+   ],
+   "optionalClientScopes": [],
+   "protocolMappers": []
+  },
+  {
+   "clientId": "no-cal-scope",
+   "enabled": true,
+   "publicClient": true,
+   "directAccessGrantsEnabled": true,
+   "standardFlowEnabled": false,
+   "protocol": "openid-connect",
+   "fullScopeAllowed": false,
+   "defaultClientScopes": [
+    "basic",
+    "profile",
+    "email",
+    "epchronos-tid"
+   ],
+   "optionalClientScopes": [],
+   "protocolMappers": [
+    {
+     "name": "epchronos-ce-audience",
+     "protocol": "openid-connect",
+     "protocolMapper": "oidc-audience-mapper",
+     "config": {
+      "included.custom.audience": "epchronos-ce",
+      "id.token.claim": "false",
+      "access.token.claim": "true",
+      "introspection.token.claim": "true"
+     }
+    }
+   ]
+  }
+ ],
+ "users": [
+  {
+   "username": "alice",
+   "enabled": true,
+   "emailVerified": true,
+   "email": "alice@example.test",
+   "firstName": "Alice",
+   "lastName": "Test",
+   "attributes": {
+    "tid": [
+     "101"
+    ]
+   }
+  },
+  {
+   "username": "bob",
+   "enabled": true,
+   "emailVerified": true,
+   "email": "bob@example.test",
+   "firstName": "Bob",
+   "lastName": "Test",
+   "attributes": {
+    "tid": [
+     "101"
+    ]
+   }
+  },
+  {
+   "username": "carol",
+   "enabled": true,
+   "emailVerified": true,
+   "email": "carol@example.test",
+   "firstName": "Carol",
+   "lastName": "Test",
+   "attributes": {
+    "tid": [
+     "202"
+    ]
+   }
+  },
+  {
+   "username": "dave",
+   "enabled": true,
+   "emailVerified": true,
+   "email": "dave@example.test",
+   "firstName": "Dave",
+   "lastName": "Test"
+  },
+  {
+   "username": "erin",
+   "enabled": true,
+   "emailVerified": true,
+   "email": "erin@example.test",
+   "firstName": "Erin",
+   "lastName": "Test",
+   "attributes": {
+    "tid": [
+     "303"
+    ]
+   }
+  }
+ ],
+ "components": {
+  "org.keycloak.userprofile.UserProfileProvider": [
+   {
+    "providerId": "declarative-user-profile",
+    "subComponents": {},
+    "config": {
+     "kc.user.profile.config": [
+      "{\"unmanagedAttributePolicy\": \"ENABLED\", \"attributes\": [{\"name\": \"username\", \"displayName\": \"${username}\", \"validations\": {\"length\": {\"min\": 3, \"max\": 255}}}, {\"name\": \"email\", \"displayName\": \"${email}\", \"validations\": {\"email\": {}}}, {\"name\": \"firstName\", \"displayName\": \"${firstName}\"}, {\"name\": \"lastName\", \"displayName\": \"${lastName}\"}]}"
+     ]
+    }
+   }
+  ]
+ }
+}
