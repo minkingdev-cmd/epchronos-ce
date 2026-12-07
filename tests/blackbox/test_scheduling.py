@@ -24,36 +24,42 @@ QUIET = 12         # seconds to wait before declaring that nothing arrived
 UNBOUND_A, UNBOUND_B = "standalone.example", "standalone-two.example"
 
 
-def req(method, path, tok=None, **kw):
-    """DAV request: bearer token when given, else the recovery admin (basic)."""
+def req(method, path, tok=None, basic=None, **kw):
+    """DAV request: bearer token when given, else the account's own basic credentials, else the recovery admin."""
     h = dict(kw.pop("headers", {}))
     auth = None
     if tok:
         h["Authorization"] = "Bearer " + tok
     else:
-        auth = _auth()
+        auth = basic or _auth()
     return requests.request(method, CE + path, headers=h, auth=auth, timeout=60, allow_redirects=False, **kw)
 
 
 class Party:
     """A scheduling participant: address (account name) and how to look at its inbox and calendar."""
 
-    def __init__(self, name, tok=None):
-        self.name, self.tok = name, tok
+    def __init__(self, name, tok=None, basic=None):
+        self.name, self.tok, self.basic = name, tok, basic
         self.acct = account_id(tok) if tok else None
 
     @property
     def inbox(self):
         return "/dav/itip/%s/inbox/" % quote(self.name)
 
+    def readable(self):
+        """True only if the observer can read the inbox: 207 and the collection's own response is returned."""
+        r = req("PROPFIND", self.inbox, self.tok, self.basic, headers={**XML, "Depth": "0"},
+                data='<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:getetag/></d:prop></d:propfind>')
+        return r.status_code == 207 and "<D:response>" in r.text, "PROPFIND %s -> HTTP %d" % (self.inbox, r.status_code)
+
     def inbox_count(self):
-        r = req("PROPFIND", self.inbox, self.tok, headers={**XML, "Depth": "1"},
+        r = req("PROPFIND", self.inbox, self.tok, self.basic, headers={**XML, "Depth": "1"},
                 data='<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:getetag/></d:prop></d:propfind>')
         return r.text.count("<D:response>") - 1 if r.status_code == 207 else 0    # minus the collection itself
 
     def calendar_has(self, u):
         """uid visible in a CalDAV calendar of this party (default calendar, depth 1 REPORT by uid)."""
-        r = req("REPORT", "/dav/cal/%s/default/" % quote(self.name), self.tok, headers={**XML, "Depth": "1"}, data=(
+        r = req("REPORT", "/dav/cal/%s/default/" % quote(self.name), self.tok, self.basic, headers={**XML, "Depth": "1"}, data=(
             '<?xml version="1.0"?><c:calendar-query xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:d="DAV:">'
             '<d:prop><d:getetag/></d:prop><c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT">'
             '<c:prop-filter name="UID"><c:text-match>%s</c:text-match></c:prop-filter></c:comp-filter>'
@@ -102,6 +108,10 @@ class Scheduling(Base):
     DRIVERS = (("JMAP", "via_jmap"), ("CalDAV", "via_caldav"))
 
     def expect(self, org_tok, org_name, att, delivered):
+        ok, why = att.readable()
+        if not ok:   # a non-delivery check on an unreadable inbox would pass vacuously
+            self.skipTest("observer cannot read %s's schedule inbox (%s); non-delivery would be unprovable" % (
+                att.name, why))
         for label, drv in self.DRIVERS:
             with self.subTest(driver=label):
                 before = att.snapshot()
@@ -136,12 +146,19 @@ class Scheduling(Base):
 
     def test_s3_bound_to_unbound_never_delivers(self):
         """tenant-a (bound) -> an account in an unbound domain: nothing arrives. The recipient is created through
-        the registry; it is observed with the admin credentials (precondition: the admin can read its inbox)."""
+        the registry with a password and observed with its own basic credentials (admin credentials as a fallback).
+        Every non-delivery check first proves the observer can read the inbox, else it SKIPs."""
         ta, alice = self.party("alice")
         name = "unbound" + uid()[3:9]
-        r = reg("x:Account/set", {"create": {"u": {"@type": "User", "name": name, "domainId": self.plain_id}}})
+        pw = "Pw-" + uid()[3:15]
+        r = reg("x:Account/set", {"create": {"u": {"@type": "User", "name": name, "domainId": self.plain_id,
+                                                    "credentials": [{"@type": "Password", "secret": pw}]}}})
+        creds = "u" in r.get("created", {})
+        if not creds:   # fall back to an account without a password, observed with the admin credentials
+            r = reg("x:Account/set", {"create": {"u": {"@type": "User", "name": name, "domainId": self.plain_id}}})
         self.assertIn("u", r.get("created", {}), "setup: cannot create the unbound-domain account: %s" % r)
-        target = Party("%s@%s" % (name, UNBOUND_A))
+        full = "%s@%s" % (name, UNBOUND_A)
+        target = Party(full, basic=(full, pw) if creds else None)
         self.expect(ta, alice.name, target, delivered=False)
 
     def test_s4_unbound_to_unbound_delivers(self):
@@ -159,8 +176,6 @@ class Scheduling(Base):
         ta = token("alice")
         alice_name = session(ta)["username"]
         self.assertTrue(alice_name.endswith("@" + UNBOUND_A), alice_name)
-        if req("PROPFIND", bob.inbox, None, headers={**XML, "Depth": "0"}).status_code != 207:
-            self.skipTest("admin credentials cannot observe the standalone attendee's schedule inbox")
         self.expect(ta, alice_name, bob, delivered=True)
 
     def test_s5_no_mail_is_stored(self):
