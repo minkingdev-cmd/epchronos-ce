@@ -54,7 +54,7 @@ class Batch(unittest.TestCase):
         acct = account_id(tok)
         cal = new_calendar(tok, acct)
         eid = set_events(tok, acct, create={"e": event(uid(), "t", "2027-03-01T10:00:00", cal)})["created"]["e"]["id"]
-        n = 8
+        n = 4  # CE default maxConcurrentRequests is 4 per account
 
         def race(make_call):
             out, barrier = [None] * n, threading.Barrier(n)

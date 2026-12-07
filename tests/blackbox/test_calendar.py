@@ -46,8 +46,7 @@ class Calendar(unittest.TestCase):
             "@type": "RecurrenceRule", "frequency": "weekly", "count": 6}])})
         eid = r["created"]["e"]["id"]
         r = set_events(tok, acct, update={eid: {
-            "recurrenceOverrides/2027-03-08T08:00:00/title": "moved",
-            "recurrenceOverrides/2027-03-08T08:00:00/start": "2027-03-08T09:00:00",
+            "recurrenceOverrides/2027-03-08T08:00:00": {"title": "moved", "start": "2027-03-08T09:00:00"},
             "recurrenceOverrides/2027-03-15T08:00:00": {"excluded": True}}})
         self.assertIn(eid, r.get("updated", {}), r)
 

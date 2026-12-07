@@ -77,7 +77,7 @@ class Auth(unittest.TestCase):
         self.assertIn("e", set_events(tb, acct_b, create={"e": event(theirs, "bob", "2027-03-01T10:00:00", cal)})["created"])
 
         def can_read():
-            r = ok(ta, "CalendarEvent/query", {"accountId": acct_b, "filter": {"inCalendars": [cal]}})
+            r = ok(ta, "CalendarEvent/query", {"accountId": acct_b, "filter": {"inCalendar": cal}})
             return bool(r and r["ids"])
 
         def can_write():

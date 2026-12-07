@@ -129,7 +129,7 @@ def query_expanded(tok, acct, after, before, cal_id=None, uid=None):
     """Expanded occurrence query (UTC window); returns the occurrence objects from CalendarEvent/get."""
     flt = {"after": after, "before": before}
     if cal_id:
-        flt["inCalendars"] = [cal_id]
+        flt["inCalendar"] = cal_id
     if uid:
         flt["uid"] = uid
     q = call1(tok, "CalendarEvent/query", {"accountId": acct, "filter": flt, "expandRecurrences": True,
