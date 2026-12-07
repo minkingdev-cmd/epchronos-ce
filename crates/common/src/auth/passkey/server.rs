@@ -154,6 +154,8 @@ impl Server {
                 .ctx(trc::Key::SpanId, session_id));
         }
 
+        self.assert_unbound_login(account.domain_id, account.oidc_issuer.as_deref())
+            .await?;
         trc::event!(
             Auth(trc::AuthEvent::Success),
             AccountName = account.name,

@@ -9,7 +9,9 @@ use super::{
     ece::{ECE_WEBPUSH_MAX_PLAINTEXT_SIZE, WEBPUSH_MAX_BODY_SIZE, ece_encrypt},
     email_push::build_email_push_object,
 };
-use crate::state_manager::{PushBatch, PushRegistration, push::destroy_push_subscription};
+use crate::state_manager::{
+    DeliveryResult, PushBatch, PushRegistration, merge_state, push::destroy_push_subscription,
+};
 use calcard::jscalendar::JSCalendarDateTime;
 use common::{Server, ipc::PushNotification, network::webpush::Vapid};
 use compact_str::CompactString;
@@ -26,7 +28,7 @@ use reqwest::{
 };
 use std::time::{Duration, Instant};
 use store::write::now;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use trc::PushSubscriptionEvent;
 use types::id::Id;
 use utils::{
@@ -66,7 +68,8 @@ impl PushRegistration {
         let push_client = push_client.clone();
         let batch = std::mem::take(&mut self.pending);
 
-        self.in_flight = true;
+        let (in_flight, members) = watch::channel(self.member_account_ids.clone());
+        self.in_flight = Some(in_flight);
         self.last_request = Instant::now();
 
         tokio::spawn(async move {
@@ -79,6 +82,9 @@ impl PushRegistration {
             let mut is_gone = false;
 
             for notification in &batch.notifications {
+                if !delivery_covers(&members, notification.recipient()) {
+                    continue;
+                }
                 match notification {
                     PushNotification::StateChange(_) | PushNotification::ViewerStateChange(_) => {}
                     PushNotification::CalendarAlert(calendar_alert) => {
@@ -162,14 +168,25 @@ impl PushRegistration {
                 }
             }
 
-            if !batch.state_changes.is_empty() {
-                let payload = PushObject::StateChange {
-                    changed: batch.state_changes,
-                };
+            let mut changed = VecMap::new();
+            if members.has_changed().is_ok() {
+                let allowed = members.borrow();
+                for ((recipient, account_id), changes) in &batch.state_changes {
+                    if allowed.contains(recipient) {
+                        let states = changed.get_mut_or_insert(*account_id);
+                        for (&data_type, state) in changes {
+                            if let State::Exact(change_id) = state {
+                                merge_state(states, data_type, *change_id);
+                            }
+                        }
+                    }
+                }
+            }
+            if !changed.is_empty() {
                 match post_object(
                     &push_client,
                     &subscription,
-                    &payload,
+                    &PushObject::StateChange { changed },
                     push_timeout,
                     vapid,
                     Urgency::Normal,
@@ -177,17 +194,15 @@ impl PushRegistration {
                 .await
                 {
                     PushOutcome::Done => {}
-                    PushOutcome::Retry => {
-                        if let PushObject::StateChange { changed } = payload {
-                            failed.state_changes = changed;
-                        }
-                    }
+                    PushOutcome::Retry => failed.state_changes = batch.state_changes,
                     PushOutcome::Gone => is_gone = true,
                 }
             }
 
             for (account_id, email_push) in email_pushes {
-                if email_push.emails.is_empty() {
+                if email_push.emails.is_empty()
+                    || !delivery_covers(&members, account_id.document_id())
+                {
                     continue;
                 }
 
@@ -214,17 +229,18 @@ impl PushRegistration {
             }
 
             let result = if is_gone {
-                if let Err(err) =
-                    destroy_push_subscription(&server, id.document_id(), subscription.id).await
+                if members.has_changed().is_ok()
+                    && let Err(err) =
+                        destroy_push_subscription(&server, id.document_id(), subscription.id).await
                 {
                     trc::error!(err.caused_by(trc::location!()));
                 }
-                Event::DeliveryGone { id }
+                DeliveryResult::Gone
             } else if failed.state_changes.is_empty()
                 && failed_email_pushes.is_empty()
                 && failed_calendar_alerts.is_empty()
             {
-                Event::DeliverySuccess { id }
+                DeliveryResult::Success
             } else {
                 failed.notifications = batch
                     .notifications
@@ -240,12 +256,23 @@ impl PushRegistration {
                     })
                     .collect();
 
-                Event::DeliveryFailure { id, failed }
+                DeliveryResult::Failure(failed)
             };
 
-            push_tx.send(result).await.ok();
+            push_tx
+                .send(Event::Delivery {
+                    id,
+                    members,
+                    result,
+                })
+                .await
+                .ok();
         });
     }
+}
+
+fn delivery_covers(members: &watch::Receiver<Vec<u32>>, recipient: u32) -> bool {
+    members.borrow().contains(&recipient) && members.has_changed().is_ok()
 }
 
 async fn post_object(

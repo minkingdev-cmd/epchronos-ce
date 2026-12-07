@@ -8,17 +8,17 @@ use super::{
     Event,
     http::{build_push_client, http_request},
 };
-use crate::state_manager::{PushBatch, PushRegistration, UpdateTrigger};
+use crate::state_manager::{DeliveryResult, PushBatch, PushRegistration, UpdateTrigger};
 use common::{
     BuildServer, IPC_CHANNEL_BUFFER, Inner, LONG_1Y_SLUMBER, Server,
     auth::BuildAccessToken,
     ipc::{PushEvent, PushNotification},
 };
 use email::push::{PushSubscription, PushSubscriptions, Urgency};
-use registry::schema::enums::Permission;
 #[cfg(not(feature = "enterprise"))]
+use registry::schema::structs::Domain;
 use registry::{
-    schema::{prelude::ObjectType, structs::Domain},
+    schema::{enums::Permission, prelude::ObjectType, structs::Account},
     types::id::ObjectId,
 };
 use std::{
@@ -117,7 +117,7 @@ pub fn spawn_push_manager(inner: Arc<Inner>) -> mpsc::Sender<Event> {
                                                     + Duration::from_millis(1)),
                                             pending: PushBatch::default(),
                                             server: subscription.clone(),
-                                            in_flight: false,
+                                            in_flight: None,
                                         },
                                     );
                                 }
@@ -193,195 +193,222 @@ pub fn spawn_push_manager(inner: Arc<Inner>) -> mpsc::Sender<Event> {
 
             match event_or_timeout {
                 Ok(Some(event)) => match event {
-                    Event::Update {
-                        account_id,
-                        trigger,
-                    } => {
-                        if !server.core.network.roles.push_notifications
-                            || (server.core.jmap.push_total_shards > 1
-                                && account_id % server.core.jmap.push_total_shards
-                                    != server.registry().cluster_push_shard())
+                    Event::Update { .. } | Event::AccessChangedAll => {
+                        let (update, owner_ids) = if let Event::Update {
+                            account_id,
+                            trigger,
+                        } = event
                         {
-                            continue;
-                        }
+                            if !server.core.network.roles.push_notifications
+                                || (server.core.jmap.push_total_shards > 1
+                                    && account_id % server.core.jmap.push_total_shards
+                                        != server.registry().cluster_push_shard())
+                            {
+                                continue;
+                            }
+                            (Some((account_id, trigger)), Vec::new())
+                        } else {
+                            let mut owner_ids = push_servers
+                                .keys()
+                                .map(|id| id.document_id())
+                                .collect::<Vec<_>>();
+                            owner_ids.sort_unstable();
+                            owner_ids.dedup();
+                            (None, owner_ids)
+                        };
+                        // Revalidate all loaded owners before dispatching another batch.
+                        for (account_id, trigger) in update.into_iter().chain(
+                            owner_ids
+                                .into_iter()
+                                .map(|id| (id, UpdateTrigger::AccessChange)),
+                        ) {
+                            // Load push subscriptions for account
+                            let (subscriptions, member_account_ids) =
+                                match load_push_subscriptions(&server, account_id).await {
+                                    Ok(subscriptions) => subscriptions,
+                                    Err(err) => {
+                                        trc::error!(err.caused_by(trc::location!()));
+                                        // Do not keep registrations whose authorization cannot be loaded.
+                                        (PushSubscriptions::default(), Vec::new())
+                                    }
+                                };
+                            // Reload only subscriptions owned by this account, not other owners
+                            // who receive notifications for it through group membership.
+                            let mut remove_push_ids = account_push_ids
+                                .get(&account_id)
+                                .into_iter()
+                                .flatten()
+                                .filter(|id| id.document_id() == account_id)
+                                .copied()
+                                .collect::<AHashSet<_>>();
 
-                        // Load push subscriptions for account
-                        let (subscriptions, member_account_ids) =
-                            match load_push_subscriptions(&server, account_id).await {
-                                Ok(subscriptions) => subscriptions,
-                                Err(err) => {
-                                    trc::error!(err.caused_by(trc::location!()));
-                                    // Do not keep registrations whose authorization cannot be loaded.
-                                    (PushSubscriptions::default(), Vec::new())
-                                }
-                            };
-                        // Reload only subscriptions owned by this account, not other owners
-                        // who receive notifications for it through group membership.
-                        let mut remove_push_ids = account_push_ids
-                            .get(&account_id)
-                            .into_iter()
-                            .flatten()
-                            .filter(|id| id.document_id() == account_id)
-                            .copied()
-                            .collect::<AHashSet<_>>();
+                            // Process subscriptions
+                            let current_time = now();
+                            let mut newest_unverified: Option<Arc<PushSubscription>> = None;
+                            let mut activate = false;
+                            let mut inactive_account_ids = Vec::new();
+                            for subscription in subscriptions
+                                .subscriptions
+                                .into_iter()
+                                .filter(|s| s.expires > current_time)
+                            {
+                                let id = Id::from_parts(subscription.id, account_id);
+                                let subscription = Arc::new(subscription);
 
-                        // Process subscriptions
-                        let current_time = now();
-                        let mut newest_unverified: Option<Arc<PushSubscription>> = None;
-                        let mut activate = false;
-                        let mut inactive_account_ids = Vec::new();
-                        for subscription in subscriptions
-                            .subscriptions
-                            .into_iter()
-                            .filter(|s| s.expires > current_time)
-                        {
-                            let id = Id::from_parts(subscription.id, account_id);
-                            let subscription = Arc::new(subscription);
+                                if subscription.verified {
+                                    remove_push_ids.remove(&id);
+                                    for account_id in &member_account_ids {
+                                        account_push_ids.entry(*account_id).or_default().insert(id);
+                                    }
 
-                            if subscription.verified {
-                                remove_push_ids.remove(&id);
-                                for account_id in &member_account_ids {
-                                    account_push_ids.entry(*account_id).or_default().insert(id);
-                                }
-
-                                match push_servers.entry(id) {
-                                    Entry::Occupied(mut entry) => {
-                                        // Update existing subscription
-                                        let entry = entry.get_mut();
-                                        entry.server = subscription.clone();
-                                        if entry.member_account_ids != member_account_ids {
-                                            activate = true;
-                                            for old_account_id in
-                                                entry.member_account_ids.iter().filter(|old_id| {
-                                                    !member_account_ids.contains(old_id)
-                                                })
-                                            {
-                                                if let Some(ids) =
-                                                    account_push_ids.get_mut(old_account_id)
+                                    match push_servers.entry(id) {
+                                        Entry::Occupied(mut entry) => {
+                                            // Update existing subscription
+                                            let entry = entry.get_mut();
+                                            entry.server = subscription.clone();
+                                            if entry.member_account_ids != member_account_ids {
+                                                activate = true;
+                                                for old_account_id in entry
+                                                    .member_account_ids
+                                                    .iter()
+                                                    .filter(|old_id| {
+                                                        !member_account_ids.contains(old_id)
+                                                    })
                                                 {
-                                                    ids.remove(&id);
-                                                    if ids.is_empty() {
-                                                        account_push_ids.remove(old_account_id);
-                                                        inactive_account_ids.push(*old_account_id);
+                                                    if let Some(ids) =
+                                                        account_push_ids.get_mut(old_account_id)
+                                                    {
+                                                        ids.remove(&id);
+                                                        if ids.is_empty() {
+                                                            account_push_ids.remove(old_account_id);
+                                                            inactive_account_ids
+                                                                .push(*old_account_id);
+                                                        }
                                                     }
                                                 }
+                                                entry.update_members(member_account_ids.clone());
                                             }
-                                            entry.member_account_ids = member_account_ids.clone();
+                                        }
+                                        Entry::Vacant(entry) => {
+                                            activate = true;
+                                            entry.insert(PushRegistration {
+                                                member_account_ids: member_account_ids.clone(),
+                                                num_attempts: 0,
+                                                last_request: Instant::now()
+                                                    - (push_throttle + Duration::from_millis(1)),
+                                                pending: PushBatch::default(),
+                                                server: subscription.clone(),
+                                                in_flight: None,
+                                            });
                                         }
                                     }
-                                    Entry::Vacant(entry) => {
-                                        activate = true;
-                                        entry.insert(PushRegistration {
-                                            member_account_ids: member_account_ids.clone(),
-                                            num_attempts: 0,
-                                            last_request: Instant::now()
-                                                - (push_throttle + Duration::from_millis(1)),
-                                            pending: PushBatch::default(),
-                                            server: subscription.clone(),
-                                            in_flight: false,
+                                } else if trigger == UpdateTrigger::Subscription {
+                                    match &newest_unverified {
+                                        Some(existing) if existing.id >= subscription.id => {}
+                                        _ => newest_unverified = Some(subscription),
+                                    }
+                                }
+                            }
+
+                            if let Some(subscription) = newest_unverified {
+                                let current_time = Instant::now();
+
+                                #[cfg(stalwart_tests)]
+                                if subscription.url.contains("skip_checks") {
+                                    last_verify.remove(&account_id);
+                                }
+
+                                match last_verify
+                                    .get(&account_id)
+                                    .map(|(verified_at, verified_id)| {
+                                        (*verified_at + push_verify_timeout, *verified_id)
+                                    })
+                                    .filter(|(verify_due, _)| *verify_due >= current_time)
+                                {
+                                    None => {
+                                        last_verify.retain(|_, (verified_at, _)| {
+                                            current_time.duration_since(*verified_at)
+                                                <= push_verify_timeout
                                         });
+                                        last_verify
+                                            .insert(account_id, (current_time, subscription.id));
+                                        pending_verify.remove(&account_id);
+                                        send_verification(
+                                            &push_client,
+                                            subscription,
+                                            &server,
+                                            push_timeout,
+                                        );
+                                    }
+                                    Some((_, verified_id)) if verified_id == subscription.id => {
+                                        trc::event!(
+                                            PushSubscription(PushSubscriptionEvent::Error),
+                                            Details = "Failed to verify push subscription",
+                                            Url = subscription.url.clone(),
+                                            AccountId = account_id,
+                                            Reason = "Too many requests"
+                                        );
+                                        pending_verify.remove(&account_id);
+                                    }
+                                    Some((verify_due, _)) => {
+                                        trc::event!(
+                                            PushSubscription(PushSubscriptionEvent::Error),
+                                            Details = "Push subscription verification deferred",
+                                            Url = subscription.url.clone(),
+                                            AccountId = account_id,
+                                            Reason = "Too many requests"
+                                        );
+                                        next_verify = Some(
+                                            next_verify
+                                                .map_or(verify_due, |next| next.min(verify_due)),
+                                        );
+                                        pending_verify
+                                            .insert(account_id, (verify_due, subscription));
                                     }
                                 }
-                            } else if trigger == UpdateTrigger::Subscription {
-                                match &newest_unverified {
-                                    Some(existing) if existing.id >= subscription.id => {}
-                                    _ => newest_unverified = Some(subscription),
-                                }
-                            }
-                        }
-
-                        if let Some(subscription) = newest_unverified {
-                            let current_time = Instant::now();
-
-                            #[cfg(stalwart_tests)]
-                            if subscription.url.contains("skip_checks") {
-                                last_verify.remove(&account_id);
-                            }
-
-                            match last_verify
-                                .get(&account_id)
-                                .map(|(verified_at, verified_id)| {
-                                    (*verified_at + push_verify_timeout, *verified_id)
-                                })
-                                .filter(|(verify_due, _)| *verify_due >= current_time)
+                            } else if trigger == UpdateTrigger::Subscription
+                                || member_account_ids.is_empty()
                             {
-                                None => {
-                                    last_verify.retain(|_, (verified_at, _)| {
-                                        current_time.duration_since(*verified_at)
-                                            <= push_verify_timeout
-                                    });
-                                    last_verify.insert(account_id, (current_time, subscription.id));
-                                    pending_verify.remove(&account_id);
-                                    send_verification(
-                                        &push_client,
-                                        subscription,
-                                        &server,
-                                        push_timeout,
-                                    );
-                                }
-                                Some((_, verified_id)) if verified_id == subscription.id => {
-                                    trc::event!(
-                                        PushSubscription(PushSubscriptionEvent::Error),
-                                        Details = "Failed to verify push subscription",
-                                        Url = subscription.url.clone(),
-                                        AccountId = account_id,
-                                        Reason = "Too many requests"
-                                    );
-                                    pending_verify.remove(&account_id);
-                                }
-                                Some((verify_due, _)) => {
-                                    trc::event!(
-                                        PushSubscription(PushSubscriptionEvent::Error),
-                                        Details = "Push subscription verification deferred",
-                                        Url = subscription.url.clone(),
-                                        AccountId = account_id,
-                                        Reason = "Too many requests"
-                                    );
-                                    next_verify = Some(
-                                        next_verify.map_or(verify_due, |next| next.min(verify_due)),
-                                    );
-                                    pending_verify.insert(account_id, (verify_due, subscription));
-                                }
+                                pending_verify.remove(&account_id);
                             }
-                        } else if trigger == UpdateTrigger::Subscription
-                            || member_account_ids.is_empty()
-                        {
-                            pending_verify.remove(&account_id);
-                        }
 
-                        // Update push server registrations
-                        if !remove_push_ids.is_empty() {
-                            for id in remove_push_ids {
-                                if let Some(subscription) = push_servers.remove(&id) {
-                                    for account_id in &subscription.member_account_ids {
-                                        if let Some(ids) = account_push_ids.get_mut(account_id) {
-                                            ids.remove(&id);
-                                            if ids.is_empty() {
-                                                account_push_ids.remove(account_id);
-                                                inactive_account_ids.push(*account_id);
+                            // Update push server registrations
+                            if !remove_push_ids.is_empty() {
+                                for id in remove_push_ids {
+                                    if let Some(subscription) = push_servers.remove(&id) {
+                                        drop(subscription.in_flight);
+                                        retry_ids.remove(&id);
+                                        for account_id in &subscription.member_account_ids {
+                                            if let Some(ids) = account_push_ids.get_mut(account_id)
+                                            {
+                                                ids.remove(&id);
+                                                if ids.is_empty() {
+                                                    account_push_ids.remove(account_id);
+                                                    inactive_account_ids.push(*account_id);
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
-                        }
-                        if (activate || !inactive_account_ids.is_empty())
-                            && register_tx
-                                .send(PushEvent::PushServerRegister {
-                                    activate: if activate {
-                                        member_account_ids
-                                    } else {
-                                        Vec::new()
-                                    },
-                                    expired: inactive_account_ids,
-                                })
-                                .is_err()
-                        {
-                            trc::event!(
-                                Server(ServerEvent::ThreadError),
-                                Details = "Error sending state change.",
-                                CausedBy = trc::location!()
-                            );
+                            if (activate || !inactive_account_ids.is_empty())
+                                && register_tx
+                                    .send(PushEvent::PushServerRegister {
+                                        activate: if activate {
+                                            member_account_ids
+                                        } else {
+                                            Vec::new()
+                                        },
+                                        expired: inactive_account_ids,
+                                    })
+                                    .is_err()
+                            {
+                                trc::event!(
+                                    Server(ServerEvent::ThreadError),
+                                    Details = "Error sending state change.",
+                                    CausedBy = trc::location!()
+                                );
+                            }
                         }
                     }
                     Event::Push { notification } => {
@@ -416,7 +443,7 @@ pub fn spawn_push_manager(inner: Arc<Inner>) -> mpsc::Sender<Event> {
                                             subscription.pending.push(notification);
                                             let last_request = subscription.last_request.elapsed();
 
-                                            if !subscription.in_flight
+                                            if subscription.in_flight.is_none()
                                                 && ((subscription.num_attempts == 0
                                                     && last_request > push_throttle)
                                                     || ((1..push_attempts_max)
@@ -466,65 +493,45 @@ pub fn spawn_push_manager(inner: Arc<Inner>) -> mpsc::Sender<Event> {
                             }
                         }
                     }
-                    Event::AccessChangedAll => {
-                        if !server.core.network.roles.push_notifications {
-                            continue;
-                        }
-                        let mut owner_ids = push_servers
-                            .keys()
-                            .map(|id| id.document_id())
-                            .collect::<Vec<_>>();
-                        owner_ids.sort_unstable();
-                        owner_ids.dedup();
-                        let push_tx = push_tx.clone();
-                        tokio::spawn(async move {
-                            for account_id in owner_ids {
-                                if push_tx
-                                    .send(Event::Update {
-                                        account_id,
-                                        trigger: UpdateTrigger::AccessChange,
-                                    })
-                                    .await
-                                    .is_err()
-                                {
-                                    trc::event!(
-                                        Server(ServerEvent::ThreadError),
-                                        Details = "Error sending push updates.",
-                                        CausedBy = trc::location!()
-                                    );
-                                    break;
-                                }
-                            }
-                        });
-                    }
                     Event::Reset => {
                         push_servers.clear();
                         account_push_ids.clear();
                         pending_verify.clear();
                         next_verify = None;
                     }
-                    Event::DeliverySuccess { id } => {
-                        if let Some(subscription) = push_servers.get_mut(&id) {
-                            subscription.num_attempts = 0;
-                            subscription.in_flight = false;
-                            if subscription.pending.is_empty() {
-                                retry_ids.remove(&id);
-                            } else {
-                                retry_ids.insert(id);
+                    Event::Delivery {
+                        id,
+                        members,
+                        result,
+                    } => {
+                        if members.has_changed().is_ok()
+                            && let Some(subscription) = push_servers.get_mut(&id)
+                        {
+                            subscription.in_flight = None;
+                            match result {
+                                DeliveryResult::Gone => {
+                                    push_servers.remove(&id);
+                                    retry_ids.remove(&id);
+                                }
+                                DeliveryResult::Success => {
+                                    subscription.num_attempts = 0;
+                                }
+                                DeliveryResult::Failure(mut failed) => {
+                                    failed.retain_members(&members.borrow());
+                                    if failed.is_empty() {
+                                        subscription.num_attempts = 0;
+                                    } else {
+                                        subscription.last_request = Instant::now();
+                                        subscription.num_attempts += 1;
+                                        subscription.pending.merge_failed(failed);
+                                    }
+                                }
                             }
-                        }
-                    }
-                    Event::DeliveryGone { id } => {
-                        push_servers.remove(&id);
-                        retry_ids.remove(&id);
-                    }
-                    Event::DeliveryFailure { id, failed } => {
-                        if let Some(subscription) = push_servers.get_mut(&id) {
-                            subscription.last_request = Instant::now();
-                            subscription.num_attempts += 1;
-                            subscription.pending.merge_failed(failed);
-                            subscription.in_flight = false;
-                            retry_ids.insert(id);
+                            if push_servers.get(&id).is_some_and(|s| !s.pending.is_empty()) {
+                                retry_ids.insert(id);
+                            } else {
+                                retry_ids.remove(&id);
+                            }
                         }
                     }
                 },
@@ -543,7 +550,10 @@ pub fn spawn_push_manager(inner: Arc<Inner>) -> mpsc::Sender<Event> {
                             return false;
                         };
                         let last_request = subscription.last_request.elapsed();
-                        let is_due = !subscription.in_flight
+                        if subscription.pending.is_empty() {
+                            return false;
+                        }
+                        let is_due = subscription.in_flight.is_none()
                             && ((subscription.num_attempts == 0 && last_request >= push_throttle)
                                 || (subscription.num_attempts > 0
                                     && last_request >= push_attempt_interval));
@@ -725,6 +735,24 @@ async fn load_push_subscriptions(
             .caused_by(trc::location!())?
             .build();
         if !access_token.has_permission(Permission::Authenticate) {
+            return Ok((PushSubscriptions::default(), Vec::new()));
+        }
+        let account = server
+            .registry()
+            .get_fresh(ObjectId::new(ObjectType::Account, account_id.into()))
+            .await?;
+        let Some(account) = account else {
+            return Ok((PushSubscriptions::default(), Vec::new()));
+        };
+        if let Account::User(account) = Account::from(account)
+            && let Some(issuer) = account.oidc_issuer
+            && !server
+                .domain_by_id(account.domain_id.document_id())
+                .await?
+                .and_then(|domain| server.get_directory_for_cached_domain(&domain))
+                .and_then(|directory| directory.oidc_discovery_document())
+                .is_some_and(|discovery| discovery.document.issuer == issuer)
+        {
             return Ok((PushSubscriptions::default(), Vec::new()));
         }
         #[cfg(not(feature = "enterprise"))]

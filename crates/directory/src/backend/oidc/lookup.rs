@@ -801,6 +801,31 @@ mod tenant_identity_tests {
             ));
         }
 
+        directory.config.claim_tenant = Some("tenant_v2".into());
+        for claims in [
+            json!({"sub": "subject", "tenant": 1001}),
+            json!({"sub": "subject", "tenant": 1001, "tenant_v2": "wrong"}),
+        ] {
+            assert!(matches!(
+                directory
+                    .build_token(claims, access, None, &ctx, None)
+                    .await,
+                Err(OidcError::AuthorizationFailed(_))
+            ));
+        }
+        let token = directory
+            .build_token(
+                json!({"sub": "subject", "tenant_v2": 1001}),
+                access,
+                None,
+                &ctx,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(token.account.email, "subject@tenant-a.example");
+        assert_eq!(token.tenant_binding.unwrap().value, "1001");
+
         directory.config.claim_tenant = None;
         for claims in [
             json!({"email": "other@elsewhere.example"}),

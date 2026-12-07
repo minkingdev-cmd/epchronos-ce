@@ -14,6 +14,7 @@ use common::ipc::{PushNotification, ViewerStateChange};
 use email::push::PushSubscription;
 use jmap_proto::types::state::State;
 use std::{sync::Arc, time::Instant};
+use tokio::sync::watch;
 use types::{id::Id, type_state::DataType};
 use utils::map::vec_map::VecMap;
 
@@ -24,12 +25,13 @@ pub struct PushRegistration {
     num_attempts: u32,
     last_request: Instant,
     pending: PushBatch,
-    in_flight: bool,
+    in_flight: Option<watch::Sender<Vec<u32>>>,
 }
 
 #[derive(Debug, Default)]
 pub struct PushBatch {
-    state_changes: VecMap<Id, VecMap<DataType, State>>,
+    // A viewer change can be routed to an account other than the payload's account.
+    state_changes: VecMap<(u32, Id), VecMap<DataType, State>>,
     notifications: Vec<PushNotification>,
 }
 
@@ -42,18 +44,20 @@ pub enum Event {
         account_id: u32,
         trigger: UpdateTrigger,
     },
-    DeliverySuccess {
+    Delivery {
         id: Id,
-    },
-    DeliveryFailure {
-        id: Id,
-        failed: PushBatch,
-    },
-    DeliveryGone {
-        id: Id,
+        members: watch::Receiver<Vec<u32>>,
+        result: DeliveryResult,
     },
     AccessChangedAll,
     Reset,
+}
+
+#[derive(Debug)]
+pub enum DeliveryResult {
+    Success,
+    Failure(PushBatch),
+    Gone,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +68,7 @@ pub enum UpdateTrigger {
 
 impl PushBatch {
     pub fn push(&mut self, notification: PushNotification) {
+        let recipient = notification.recipient();
         match notification {
             PushNotification::StateChange(state_change)
             | PushNotification::ViewerStateChange(ViewerStateChange {
@@ -73,7 +78,7 @@ impl PushBatch {
                 if !state_change.types.is_empty() {
                     let states = self
                         .state_changes
-                        .get_mut_or_insert(Id::from(state_change.account_id));
+                        .get_mut_or_insert((recipient, Id::from(state_change.account_id)));
                     for data_type in state_change.types {
                         merge_state(states, data_type, state_change.change_id);
                     }
@@ -84,8 +89,8 @@ impl PushBatch {
     }
 
     pub fn merge_failed(&mut self, failed: PushBatch) {
-        for (account_id, failed_states) in failed.state_changes {
-            let states = self.state_changes.get_mut_or_insert(account_id);
+        for (key, failed_states) in failed.state_changes {
+            let states = self.state_changes.get_mut_or_insert(key);
             for (data_type, state) in failed_states {
                 if let State::Exact(change_id) = state {
                     merge_state(states, data_type, change_id);
@@ -100,6 +105,14 @@ impl PushBatch {
         }
     }
 
+    fn retain_members(&mut self, members: &[u32]) {
+        self.state_changes
+            .inner
+            .retain(|entry| members.contains(&entry.key.0));
+        self.notifications
+            .retain(|notification| members.contains(&notification.recipient()));
+    }
+
     pub fn is_empty(&self) -> bool {
         self.state_changes.is_empty() && self.notifications.is_empty()
     }
@@ -110,11 +123,62 @@ impl PushBatch {
     }
 }
 
+impl PushRegistration {
+    fn update_members(&mut self, members: Vec<u32>) {
+        self.pending.retain_members(&members);
+        if let Some(in_flight) = &self.in_flight {
+            // A later addition must not resurrect items from this delivery.
+            in_flight.send_modify(|current| current.retain(|id| members.contains(id)));
+        }
+        self.member_account_ids = members;
+    }
+}
+
 fn merge_state(states: &mut VecMap<DataType, State>, data_type: DataType, change_id: u64) {
     match states.get_mut(&data_type) {
         Some(State::Exact(current)) if *current >= change_id => {}
         Some(state) => *state = State::Exact(change_id),
         None => states.append(data_type, State::Exact(change_id)),
+    }
+}
+
+#[cfg(test)]
+mod membership_tests {
+    use super::*;
+    use common::ipc::CalendarAlert;
+    use types::type_state::StateChange;
+
+    #[test]
+    fn pending_batch_drops_departed_recipients() {
+        let mut batch = PushBatch::default();
+        let state = StateChange {
+            account_id: 1,
+            change_id: 42,
+            types: [DataType::CalendarEvent].into_iter().collect(),
+        };
+        batch.push(PushNotification::StateChange(state));
+        batch.push(PushNotification::ViewerStateChange(ViewerStateChange {
+            viewer_id: 2,
+            change: state,
+        }));
+        for account_id in [1, 2] {
+            batch.push(PushNotification::CalendarAlert(CalendarAlert {
+                account_id,
+                event_account_id: 1,
+                event_id: 7,
+                recurrence_id: None,
+                uid: "event".into(),
+                alert_id: "alarm".into(),
+            }));
+        }
+
+        batch.retain_members(&[1]);
+        assert_eq!(
+            batch.state_changes.keys().copied().collect::<Vec<_>>(),
+            [(1, Id::from(1u32))],
+        );
+        assert_eq!(batch.notifications.len(), 1);
+        assert_eq!(batch.notifications[0].recipient(), 1);
     }
 }
 

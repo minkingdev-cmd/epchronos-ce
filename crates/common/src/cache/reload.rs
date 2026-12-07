@@ -11,7 +11,7 @@ use crate::{
         storage::Storage,
         telemetry::Telemetry,
     },
-    ipc::{QueueEvent, RegistryChange},
+    ipc::{PushEvent, QueueEvent, RegistryChange},
     network::security::BlockedIps,
 };
 use ahash::AHashMap;
@@ -169,6 +169,21 @@ impl Server {
                             // Update core
                             self.inner.shared_core.store(core.into());
                             self.invalidate_local_auth_caches();
+                            if !self.registry().is_recovery_mode()
+                                && self
+                                    .inner
+                                    .ipc
+                                    .push_tx
+                                    .send(PushEvent::AccessChangedAll)
+                                    .await
+                                    .is_err()
+                            {
+                                trc::event!(
+                                    Server(trc::ServerEvent::ThreadError),
+                                    Details = "Error sending push access change.",
+                                    CausedBy = trc::location!()
+                                );
+                            }
 
                             // Update tracers
 
