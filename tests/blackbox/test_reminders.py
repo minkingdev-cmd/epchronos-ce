@@ -172,6 +172,11 @@ class Reminders(unittest.TestCase):
         got = self._collect(hook, rids, 2)
         self._judge(got, rids, [0, 2], 1)
 
+    def _assert_override_stored(self, tok, acct, eid, rid):
+        stored = call1(tok, "CalendarEvent/get", {"accountId": acct, "ids": [eid], "properties": [
+            "recurrenceOverrides"]})["list"][0].get("recurrenceOverrides") or {}
+        self.assertIn(rid, stored, "the new occurrence override was not stored: %s" % (stored,))
+
     def _acked_alert(self):
         trigger = {"@type": "OffsetTrigger", "offset": "PT0S", "relativeTo": "start"}
         return {"@type": "Alert", "action": "email", "trigger": trigger,
@@ -186,6 +191,7 @@ class Reminders(unittest.TestCase):
         u, eid, rids = self._recurring(tok, acct, cal)
         r = set_events(tok, acct, update={eid: {"recurrenceOverrides": {rids[1]: {"alerts/mail": self._acked_alert()}}}})
         self.assertIn(eid, r.get("updated", {}), "update was not accepted: %s" % (r,))
+        self._assert_override_stored(tok, acct, eid, rids[1])
         got = self._collect(hook, rids, 2)
         self._judge(got, rids, [0, 2], 1)
 
@@ -198,21 +204,23 @@ class Reminders(unittest.TestCase):
         u, eid, rids = self._recurring(tok, acct, cal, overrides={2: {"title": "x"}})
         r = set_events(tok, acct, update={eid: {"recurrenceOverrides/%s" % rids[1]: {"alerts/mail": self._acked_alert()}}})
         self.assertIn(eid, r.get("updated", {}), "acknowledgement patch was not accepted: %s" % (r,))
+        self._assert_override_stored(tok, acct, eid, rids[1])
         got = self._collect(hook, rids, 2)
         self._judge(got, rids, [0, 2], 1)
 
-    def test_20d_inherited_alert_acknowledgement_pointer_in_update(self):
-        """Documents native semantics (contract section 12): in an update, an occurrence patch that only sets
-        "alerts/mail/acknowledged" on an alert the occurrence inherits is not stored as an occurrence
-        acknowledgement. Captures what is stored and what fires; expected: all three occurrences post."""
+    def test_20d_acknowledgement_pointer_by_update(self):
+        """F1b/F1c via update, shape 3 (the original 20b observation): the whole property is set with the
+        occurrence patch {"alerts/mail/acknowledged": <now>} on the inherited alert. Before F1c the server accepted
+        the update but dropped the new override, so occurrence 2 fired. Expect POST for 1 and 3, NONE for 2."""
         hook = self.receiver()
         tok, acct, cal = fresh()
         u, eid, rids = self._recurring(tok, acct, cal)
         r = set_events(tok, acct, update={eid: {"recurrenceOverrides": {
             rids[1]: {"alerts/mail/acknowledged": iso(datetime.now(timezone.utc)) + "Z"}}}})
         self.assertIn(eid, r.get("updated", {}), "update was not accepted: %s" % (r,))
+        self._assert_override_stored(tok, acct, eid, rids[1])
         got = self._collect(hook, rids, 2)
-        self._judge(got, rids, [0, 1, 2], 1)
+        self._judge(got, rids, [0, 2], 1)
 
 if __name__ == "__main__":
     unittest.main()
