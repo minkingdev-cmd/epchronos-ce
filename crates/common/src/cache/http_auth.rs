@@ -5,6 +5,7 @@
  */
 
 use crate::{HttpAuthCache, auth::TokenScope};
+use ahash::AHashMap;
 use quick_cache::sync::DefaultLifecycle;
 use siphasher::sip128::{Hasher128, SipHasher13};
 use std::{
@@ -36,6 +37,13 @@ pub struct HttpAuthKeyHasher(u64);
 pub struct GrantRevocations {
     epoch: AtomicU64,
     change: Mutex<()>,
+    push_access_changes: parking_lot::Mutex<PushAccessChanges>,
+}
+
+#[derive(Debug, Default)]
+struct PushAccessChanges {
+    all: RevocationEpoch,
+    owners: AHashMap<u32, RevocationEpoch>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -132,6 +140,27 @@ impl GrantRevocations {
         RevocationEpoch(self.epoch.load(Ordering::Acquire))
     }
 
+    pub fn last_push_access_change(&self, owner: u32) -> RevocationEpoch {
+        let changes = self.push_access_changes.lock();
+        changes.owners.get(&owner).copied().unwrap_or(changes.all)
+    }
+
+    // Both recording methods run inside the epoch guard. Use its closing (even)
+    // epoch so publications made while the write was in progress are also stale.
+    pub(super) fn record_push_access_changes(&self, owners: impl IntoIterator<Item = u32>) {
+        let epoch = RevocationEpoch(self.epoch().0 + 1);
+        self.push_access_changes
+            .lock()
+            .owners
+            .extend(owners.into_iter().map(|owner| (owner, epoch)));
+    }
+
+    pub(super) fn record_all_push_access_changes(&self) {
+        let mut changes = self.push_access_changes.lock();
+        changes.all = RevocationEpoch(self.epoch().0 + 1);
+        changes.owners.clear();
+    }
+
     pub async fn stable_epoch(&self) -> RevocationEpoch {
         let _lock = self.change.lock().await;
         self.epoch()
@@ -219,6 +248,37 @@ impl CacheItemWeight for HttpAuthKey {
 #[cfg(test)]
 mod epoch_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn publication_between_access_changes_is_stale_without_revalidation() {
+        let revocations = GrantRevocations::default();
+        let before = revocations.epoch();
+        let revoke = revocations.begin_change().await;
+        revocations.record_push_access_changes([7]);
+        let during_revoke = revocations.epoch();
+        drop(revoke);
+        let between = revocations.epoch();
+        let restore = revocations.begin_change().await;
+        revocations.record_push_access_changes([7]);
+        let during_restore = revocations.epoch();
+        drop(restore);
+
+        let cutoff = revocations.last_push_access_change(7);
+        assert!(before < cutoff && during_revoke < cutoff);
+        assert!(between < cutoff && during_restore < cutoff);
+        assert_eq!(revocations.epoch(), cutoff);
+        assert_eq!(revocations.last_push_access_change(8), before);
+
+        let grant_eviction = revocations.begin_change().await;
+        drop(grant_eviction);
+        assert_eq!(revocations.last_push_access_change(7), cutoff);
+
+        let reload = revocations.begin_change().await;
+        revocations.record_all_push_access_changes();
+        drop(reload);
+        assert_eq!(revocations.last_push_access_change(7), revocations.epoch());
+        assert_eq!(revocations.last_push_access_change(8), revocations.epoch());
+    }
 
     #[tokio::test]
     async fn writers_serialize_and_stale_epochs_cannot_admit() {

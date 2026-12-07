@@ -219,6 +219,7 @@ impl Server {
                     || new_member_group_ids.is_some();
 
                 if has_changes {
+                    let changes_authorisation = secret.is_some() || new_member_group_ids.is_some();
                     let mut updated_account = current_user.clone();
                     if let Some(secret) = secret {
                         updated_account.set_password(secret);
@@ -233,6 +234,13 @@ impl Server {
                         updated_account.member_group_ids = member_group_ids.into();
                     }
                     let updated_account = Object::from(Account::User(updated_account));
+                    // Group resolution (which may sync accounts) is complete before
+                    // taking the guard. Pass it through local cache invalidation.
+                    let change = if changes_authorisation {
+                        Some(self.inner.cache.grant_revocations.begin_change().await)
+                    } else {
+                        None
+                    };
                     if external_oidc {
                         self.assert_authentication_core_current()?;
                     }
@@ -249,7 +257,7 @@ impl Server {
                         RegistryWriteResult::Success(id) => {
                             let mut invalidator = CacheInvalidationBuilder::default();
                             invalidator.process_update(id, &current_account, &updated_account);
-                            self.invalidate_caches(invalidator)
+                            self.invalidate_caches_after_write(invalidator, change)
                                 .await
                                 .caused_by(trc::location!())?;
 

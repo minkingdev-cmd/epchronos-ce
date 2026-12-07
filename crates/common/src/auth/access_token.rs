@@ -103,10 +103,12 @@ impl Server {
                 let member_of = {
                     let mut member_of = Vec::with_capacity(account.member_group_ids.len());
                     for &group_id in account.member_group_ids.iter() {
-                        if matches!(
-                            self.registry().object::<Account>(group_id).await?,
-                            Some(Account::Group(group)) if group.domain_id == account.domain_id
-                        ) {
+                        if let Some(Account::Group(group)) =
+                            self.registry().object::<Account>(group_id).await?
+                            && self
+                                .group_domain_visible(account.domain_id, group.domain_id)
+                                .await?
+                        {
                             member_of.push(group_id.document_id());
                         }
                     }
@@ -269,6 +271,27 @@ impl Server {
                 .update_size())
             }
         }
+    }
+
+    #[cfg(not(feature = "enterprise"))]
+    pub(crate) async fn group_domain_visible(
+        &self,
+        user_domain: types::id::Id,
+        group_domain: types::id::Id,
+    ) -> trc::Result<bool> {
+        if user_domain != group_domain {
+            for id in [user_domain, group_domain] {
+                if !self
+                    .registry()
+                    .object::<structs::Domain>(id)
+                    .await?
+                    .is_some_and(|domain| domain.tenant_binding.is_none())
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     async fn acl_items_by_grantee(
