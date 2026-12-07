@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Provision CE through the supported registry JMAP API (urn:stalwart:jmap) as the recovery admin.
 
-  provision.py bootstrap   server in bootstrap mode: x:Bootstrap/set (data store, default domain t101.epchronos)
+  provision.py bootstrap   server in bootstrap mode: x:Bootstrap/set (data store, default domain t101.epchronos.internal)
   provision.py configure   server in recovery mode: OIDC directory, authentication, domain t202, HTTP listener
 """
 import json
@@ -47,7 +47,7 @@ def singleton_id(obj):
 def bootstrap():
     sid = singleton_id("Bootstrap")
     res = set_ok("x:Bootstrap/set", {"update": {sid: {
-        "defaultDomain": "t101.epchronos",
+        "defaultDomain": "t101.epchronos.internal",
         "defaultHostname": "localhost",
         "dataStore": {"@type": "RocksDb", "path": os.path.join(workdir, "data")},
         "directory": {"@type": "Internal"},
@@ -65,16 +65,16 @@ def configure():
         "issuerUrl": ISSUER,
         "acceptedAudiences": {"epchronos-ce": True},
         "unscopedTokens": "reject",
-        # Account name = <sub>@<usernameDomain>. The contract's <sub>@t<tid>.epchronos mapping is a CE-change
+        # Account name = <sub>@<usernameDomain>. The contract's <sub>@t<tid>.epchronos.internal mapping is a CE-change
         # not yet implemented; this is the closest native configuration.
         "claimUsername": "sub",
-        "usernameDomain": "t101.epchronos",
+        "usernameDomain": "t101.epchronos.internal",
     }}}, "d")
     dir_id = d["created"]["d"]["id"]
     sid = singleton_id("Authentication")
     set_ok("x:Authentication/set", {"update": {sid: {"directoryId": dir_id}}}, sid)
     set_ok("x:Domain/set", {"create": {"t202": {
-        "name": "t202.epchronos", "enable": True,
+        "name": "t202.epchronos.internal", "enable": True,
         "certificateManagement": {"@type": "Manual"},
         "dkimManagement": {"@type": "Manual"},
         "dnsManagement": {"@type": "Manual"},
