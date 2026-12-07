@@ -172,13 +172,26 @@ class Reminders(unittest.TestCase):
         got = self._collect(hook, rids, 2)
         self._judge(got, rids, [0, 2], 1)
 
-    def test_20b_acknowledgement_by_patch_is_accepted(self):
-        """F1b via update: patching recurrenceOverrides/<occ2> (an override that does not exist yet) with
-        {"alerts/mail/acknowledged": <now>} must be accepted, and the same reminder pattern follows (1 and 3 post,
-        2 does not). Recorded separately from 20 so a rejected patch is visible as its own failure."""
+    def test_20b_acknowledgement_by_setting_the_whole_property(self):
+        """F1b via update, shape 1: the event has no recurrenceOverrides, so the whole property is set:
+        "recurrenceOverrides": {<occ2>: {"alerts/mail/acknowledged": <now>}} (a deeper path would be invalidPatch by
+        RFC 8620 5.3: every segment before the last must exist). Expect POST for 1 and 3, NONE for 2."""
         hook = self.receiver()
         tok, acct, cal = fresh()
         u, eid, rids = self._recurring(tok, acct, cal)
+        r = set_events(tok, acct, update={eid: {"recurrenceOverrides": {
+            rids[1]: {"alerts/mail/acknowledged": iso(datetime.now(timezone.utc)) + "Z"}}}})
+        self.assertIn(eid, r.get("updated", {}), "update was not accepted: %s" % (r,))
+        got = self._collect(hook, rids, 2)
+        self._judge(got, rids, [0, 2], 1)
+
+    def test_20c_acknowledgement_by_patch_into_existing_overrides(self):
+        """F1b via update, shape 2: the event is created with an unrelated override (occurrence 3 retitled), then
+        "recurrenceOverrides/<occ2>" is patched with {"alerts/mail/acknowledged": <now>}. Expect POST for 1 and 3,
+        NONE for 2."""
+        hook = self.receiver()
+        tok, acct, cal = fresh()
+        u, eid, rids = self._recurring(tok, acct, cal, overrides={2: {"title": "x"}})
         r = set_events(tok, acct, update={eid: {"recurrenceOverrides/%s" % rids[1]: {
             "alerts/mail/acknowledged": iso(datetime.now(timezone.utc)) + "Z"}}})
         self.assertIn(eid, r.get("updated", {}), "acknowledgement patch was not accepted: %s" % (r,))
