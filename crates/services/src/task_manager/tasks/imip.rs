@@ -19,7 +19,7 @@ use common::{
 use groupware::{
     calendar::itip::{ItipIngest, ItipIngestError, ItipOrigin},
     scheduling::{
-        ItipSummary, ItipValue,
+        ItipMessages, ItipSummary, ItipValue,
         format::{DateStyle, TextFormatter, hyperlink},
     },
 };
@@ -31,7 +31,9 @@ use mail_builder::{
 use mail_parser::decoders::html::html_to_text;
 use registry::{
     schema::enums::Permission,
-    schema::structs::{Domain, Task, TaskCalendarItipContents, TaskCalendarItipMessage},
+    schema::structs::{
+        Domain, Task, TaskCalendarItipContents, TaskCalendarItipMessage, TaskStatus,
+    },
     types::{EnumImpl, list::List, map::Map},
 };
 use smtp::{
@@ -40,7 +42,10 @@ use smtp::{
 };
 use smtp_proto::{MailFrom, RcptTo};
 use std::{sync::Arc, time::Duration};
-use store::{ahash::AHashMap, write::now};
+use store::{
+    ahash::AHashMap,
+    write::{BatchBuilder, now},
+};
 use trc::AddContext;
 use utils::template::{Template, Variable, Variables};
 
@@ -250,14 +255,29 @@ async fn send_imip(
                     return Ok(true);
                 }
 
-                Box::pin(server.itip_ingest(
+                if let Some(response) = Box::pin(server.itip_ingest(
                     &recipient_info,
                     from,
                     ItipOrigin::Submission,
                     recipient.as_str(),
                     data,
                 ))
-                .await?;
+                .await?
+                {
+                    let mut batch = BatchBuilder::new();
+                    batch
+                        .with_account_id(recipient_id)
+                        .schedule_task(Task::CalendarItipMessage(TaskCalendarItipMessage {
+                            account_id: recipient_id.into(),
+                            document_id: Default::default(),
+                            messages: ItipMessages::new(vec![response]).messages.into(),
+                            status: TaskStatus::now(),
+                        }));
+                    server
+                        .commit_batch(batch)
+                        .await
+                        .caused_by(trc::location!())?;
+                }
                 trc::event!(
                     Calendar(trc::CalendarEvent::ItipMessageReceived),
                     AccountId = recipient_id,
