@@ -73,6 +73,22 @@ class Party:
         return self.inbox_count() > before or self.calendar_has(u)
 
 
+def basic_jmap(basic, calls):
+    """JMAP request authenticated with the account's own basic credentials; returns the method responses."""
+    r = requests.post(CE + "/jmap", auth=basic, timeout=60, json={
+        "using": lib.CAL_USING, "methodCalls": [[n, a, "c%d" % i] for i, (n, a) in enumerate(calls)]})
+    r.raise_for_status()
+    return r.json()["methodResponses"]
+
+
+def basic_account_id(basic):
+    r = requests.get(CE + "/.well-known/jmap", auth=basic, timeout=30, allow_redirects=False)
+    if r.status_code in (301, 302, 307, 308):
+        r = requests.get(r.headers["Location"], auth=basic, timeout=30)
+    r.raise_for_status()
+    return r.json()["primaryAccounts"][lib.CAL]
+
+
 def ics(u, org, att):
     return ("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//bb//EN\r\nBEGIN:VEVENT\r\nUID:%s\r\nDTSTAMP:20261201T000000Z\r\n"
             "DTSTART:20270701T100000Z\r\nDURATION:PT1H\r\nSUMMARY:sched\r\nORGANIZER:mailto:%s\r\n"
@@ -82,9 +98,14 @@ def ics(u, org, att):
 
 class Scheduling(Base):
     # ----- drivers: each returns the uid used; the organizer's own event must be created normally ------------
-    def via_jmap(self, org_tok, org_name, att_name):
-        acct = account_id(org_tok)
-        cal = new_calendar(org_tok, acct)
+    def via_jmap(self, org_tok, org_name, att_name, basic=None):
+        if basic:
+            acct = basic_account_id(basic)
+            name, r, _ = basic_jmap(basic, [("Calendar/set", {"accountId": acct, "create": {"k": {"name": uid()}}})])[0]
+            cal = r["created"]["k"]["id"]
+        else:
+            acct = account_id(org_tok)
+            cal = new_calendar(org_tok, acct)
         u = uid()
         e = event(u, "sched", "2027-07-01T10:00:00", cal, tz="UTC")
         e["organizerCalendarAddress"] = "mailto:" + org_name
@@ -93,21 +114,25 @@ class Scheduling(Base):
                   "roles": {"owner": True, "attendee": True}, "participationStatus": "accepted"},
             "a": {"@type": "Participant", "name": "att", "calendarAddress": "mailto:" + att_name,
                   "roles": {"attendee": True}, "participationStatus": "needs-action", "expectReply": True}}
-        r = call1(org_tok, "CalendarEvent/set", {"accountId": acct, "sendSchedulingMessages": True,
-                                                 "create": {"c": e}})
+        args = {"accountId": acct, "sendSchedulingMessages": True, "create": {"c": e}}
+        if basic:
+            name, r, _ = basic_jmap(basic, [("CalendarEvent/set", args)])[0]
+            self.assertEqual(name, "CalendarEvent/set", r)
+        else:
+            r = call1(org_tok, "CalendarEvent/set", args)
         self.assertIn("c", r.get("created", {}), "organizer's own event was not created: %s" % r)
         return u
 
-    def via_caldav(self, org_tok, org_name, att_name):
+    def via_caldav(self, org_tok, org_name, att_name, basic=None):
         u = uid()
-        r = req("PUT", "/dav/cal/%s/default/%s.ics" % (quote(org_name), u), org_tok,
+        r = req("PUT", "/dav/cal/%s/default/%s.ics" % (quote(org_name), u), org_tok, basic,
                 headers={"Content-Type": "text/calendar"}, data=ics(u, org_name, att_name))
         self.assertIn(r.status_code, (200, 201, 204), "organizer's own event was not created: %s" % r.text[:200])
         return u
 
     DRIVERS = (("JMAP", "via_jmap"), ("CalDAV", "via_caldav"))
 
-    def expect(self, org_tok, org_name, att, delivered):
+    def expect(self, org_tok, org_name, att, delivered, org_basic=None):
         ok, why = att.readable()
         if not ok:   # a non-delivery check on an unreadable inbox would pass vacuously
             self.skipTest("observer cannot read %s's schedule inbox (%s); non-delivery would be unprovable" % (
@@ -115,7 +140,7 @@ class Scheduling(Base):
         for label, drv in self.DRIVERS:
             with self.subTest(driver=label):
                 before = att.snapshot()
-                u = getattr(self, drv)(org_tok, org_name, att.name)
+                u = getattr(self, drv)(org_tok, org_name, att.name, basic=org_basic)
                 if delivered:
                     ok = lib.wait_for(lambda: att.delivered(before, u), WAIT, 1.0)
                     print("\n[%s] delivered: inbox grew=%s, calendar=%s" % (
@@ -160,6 +185,25 @@ class Scheduling(Base):
         full = "%s@%s" % (name, UNBOUND_A)
         target = Party(full, basic=(full, pw) if creds else None)
         self.expect(ta, alice.name, target, delivered=False)
+
+    def test_s3b_unbound_to_bound_never_delivers(self):
+        """Reverse of s3: an unbound-domain organizer (admin-created account with a password, standalone.example)
+        invites a bound tenant-a attendee (bob): nothing arrives via JMAP or CalDAV. SKIPs if the unbound organizer
+        cannot authenticate, or if the attendee's inbox is not provably readable."""
+        _, bob = self.party("bob")
+        name = "unboundorg" + uid()[3:9]
+        pw = "Pw-" + uid()[3:15]
+        r = reg("x:Account/set", {"create": {"u": {"@type": "User", "name": name, "domainId": self.plain_id,
+                                                    "credentials": [{"@type": "Password", "secret": pw}]}}})
+        if "u" not in r.get("created", {}):
+            self.skipTest("cannot create an unbound-domain organizer with a password: %s" % r)
+        full = "%s@%s" % (name, UNBOUND_A)
+        basic = (full, pw)
+        try:
+            basic_account_id(basic)
+        except (requests.RequestException, KeyError) as e:
+            self.skipTest("the unbound organizer cannot authenticate with basic credentials: %s" % e)
+        self.expect(None, full, bob, delivered=False, org_basic=basic)
 
     def test_s4_unbound_to_unbound_delivers(self):
         """Two accounts in two unbound domains (standalone mode, upstream behaviour): delivery arrives. The
