@@ -101,7 +101,7 @@ The multi-tenancy implementation is independently developed using legally reusab
 
 ### Authentication
 
-EPChronos CE integrates with EduPlus2's Keycloak-based authentication infrastructure using standard OAuth 2.0 and OpenID Connect mechanisms.
+EPChronos CE authenticates users and services through any standards-compliant OAuth 2.0 / OpenID Connect provider configured by the operator. One deployment trusts one issuer; an optional tenant claim maps each token to a tenant domain configured in CE.
 
 Authentication establishes user and service identity, while all business authorization remains under the control of EPChronos CE.
 
@@ -211,7 +211,7 @@ Calendar semantics are not simulated using generic background execution tasks.
 
 ### Independent Authorization
 
-Authentication is delegated to EduPlus2's Keycloak infrastructure.
+Authentication is delegated to an operator-configured OAuth 2.0 / OpenID Connect provider.
 
 Tenant management, authorization, membership, and resource permissions remain under the control of EPChronos CE.
 
@@ -275,7 +275,7 @@ The capabilities described in this document represent the intended product scope
 - [ ] Complete source and dependency license review.
 - [ ] Establish a dedicated calendar product profile.
 - [ ] Establish independent build and regression test infrastructure.
-- [ ] Integrate EduPlus2 Keycloak authentication.
+- [ ] Integrate standard OAuth 2.0 / OpenID Connect authentication.
 - [ ] Implement autonomous multi-tenancy.
 - [ ] Extend tenant-aware authorization and resource ACLs.
 - [ ] Validate inherited calendar capabilities.
