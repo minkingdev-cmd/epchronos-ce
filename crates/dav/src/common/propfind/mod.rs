@@ -824,19 +824,6 @@ async fn add_base_collection_response(
 
                 fields.push(DavPropertyValue::new(prop.clone(), hrefs));
             }
-            DavProperty::Principal(PrincipalProperty::AddressbookHomeSet) => {
-                let hrefs = build_home_set(
-                    server,
-                    access_token,
-                    account_info.name(),
-                    access_token.account_id(),
-                    false,
-                )
-                .await
-                .caused_by(trc::location!())?;
-
-                fields.push(DavPropertyValue::new(prop.clone(), hrefs));
-            }
             DavProperty::WebDav(WebDavProperty::SupportedReportSet) => {
                 let reports = match collection {
                     Collection::Principal => ReportSet::principal(),
