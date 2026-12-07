@@ -110,7 +110,7 @@ impl OpenIdDirectory {
         }
         drop(keys);
 
-        let Some(mut claims) = claims else {
+        let Some(claims) = claims else {
             return Err(match last_err {
                 Some(err)
                     if matches!(
@@ -134,57 +134,8 @@ impl OpenIdDirectory {
         let access = self.token_access(client_claim(&claims)?, token_scopes(&claims), ctx)?;
         let expires_at = claims.get("exp").and_then(Value::as_u64);
 
-        let (username, tenant, missing_username) = if let Some(claim) =
-            self.config.claim_tenant.as_deref()
-        {
-            let (username, domain, binding) =
-                resolve_tenant_identity(&claims, &self.config.claim_username, claim, ctx.registry)
-                    .await?;
-            (Ok(username), Some((domain, binding)), false)
-        } else {
-            (
-                self.resolve_username(&claims),
-                None,
-                is_claim_missing(&claims, Some(&self.config.claim_username)),
-            )
-        };
-        if (username.is_err()
-            || missing_username
-            || is_claim_missing(&claims, self.config.claim_name.as_deref())
-            || is_claim_missing(&claims, self.config.claim_groups.as_deref()))
-            && let Some(endpoint) = self.discovery.document.userinfo_endpoint.as_deref()
-        {
-            match self.fetch_userinfo(endpoint, token).await {
-                Ok(Value::Object(userinfo)) => {
-                    if let Value::Object(base) = &mut claims {
-                        for (key, value) in userinfo {
-                            if base.get(&key).is_none_or(Value::is_null) {
-                                base.insert(key, value);
-                            }
-                        }
-                    }
-                }
-                Err(err) if username.is_err() => return Err(err),
-                _ => {}
-            }
-        }
-        let username = match username {
-            Ok(username) if !missing_username => username,
-            _ => self.resolve_username(&claims)?,
-        };
-        let (account, tenant_binding) = match tenant {
-            Some((domain, binding)) => (
-                self.build_tenant_account(username, &domain, &claims)?,
-                Some(binding),
-            ),
-            None => (self.build_unbound_account(username, &claims), None),
-        };
-        Ok(ExternalToken {
-            account,
-            tenant_binding,
-            access,
-            expires_at,
-        })
+        self.build_token(claims, access, expires_at, ctx, Some(token))
+            .await
     }
 
     async fn authenticate_opaque(
@@ -208,7 +159,7 @@ impl OpenIdDirectory {
                         OidcError::Config("The IdP metadata has no userinfo_endpoint".to_string())
                     })?;
                 let claims = self.fetch_userinfo(endpoint, token).await?;
-                self.build_opaque_token(&claims, access, None, ctx).await
+                self.build_token(claims, access, None, ctx, None).await
             }
             OpaqueValidation::Introspection(auth) => self.introspect(token, auth, ctx).await,
         }
@@ -286,35 +237,67 @@ impl OpenIdDirectory {
 
         self.check_audience(&claims, ctx)?;
         let access = self.token_access(client_claim(&claims)?, token_scopes(&claims), ctx)?;
-        self.build_opaque_token(
-            &claims,
-            access,
-            claims.get("exp").and_then(Value::as_u64),
-            ctx,
-        )
-        .await
+        let expires_at = claims.get("exp").and_then(Value::as_u64);
+        self.build_token(claims, access, expires_at, ctx, None)
+            .await
     }
 
-    async fn build_opaque_token(
+    async fn build_token(
         &self,
-        claims: &Value,
+        mut claims: Value,
         access: TokenAccess,
         expires_at: Option<u64>,
         ctx: &TokenContext<'_>,
+        jwt: Option<&str>,
     ) -> Result<ExternalToken, OidcError> {
-        let (account, tenant_binding) = if let Some(claim) = self.config.claim_tenant.as_deref() {
+        // Bind the identity before supplementing JWT profile claims with UserInfo.
+        let (username, tenant, missing_username) = if let Some(claim) =
+            self.config.claim_tenant.as_deref()
+        {
             let (username, domain, binding) =
-                resolve_tenant_identity(claims, &self.config.claim_username, claim, ctx.registry)
+                resolve_tenant_identity(&claims, &self.config.claim_username, claim, ctx.registry)
                     .await?;
-            (
-                self.build_tenant_account(username, &domain, claims)?,
-                Some(binding),
-            )
+            (Ok(username), Some((domain, binding)), false)
         } else {
             (
-                self.build_unbound_account(self.resolve_username(claims)?, claims),
+                self.resolve_username(&claims),
                 None,
+                is_claim_missing(&claims, Some(&self.config.claim_username)),
             )
+        };
+        let username = if let Some(token) = jwt
+            && (username.is_err()
+                || missing_username
+                || is_claim_missing(&claims, self.config.claim_name.as_deref())
+                || is_claim_missing(&claims, self.config.claim_groups.as_deref()))
+            && let Some(endpoint) = self.discovery.document.userinfo_endpoint.as_deref()
+        {
+            match self.fetch_userinfo(endpoint, token).await {
+                Ok(Value::Object(userinfo)) => {
+                    if let Value::Object(base) = &mut claims {
+                        for (key, value) in userinfo {
+                            if base.get(&key).is_none_or(Value::is_null) {
+                                base.insert(key, value);
+                            }
+                        }
+                    }
+                }
+                Err(err) if username.is_err() => return Err(err),
+                _ => {}
+            }
+            match username {
+                Ok(username) if !missing_username => username,
+                _ => self.resolve_username(&claims)?,
+            }
+        } else {
+            username?
+        };
+        let (account, tenant_binding) = match tenant {
+            Some((domain, binding)) => (
+                self.build_tenant_account(username, &domain, &claims)?,
+                Some(binding),
+            ),
+            None => (self.build_unbound_account(username, &claims), None),
         };
         Ok(ExternalToken {
             account,
@@ -664,19 +647,29 @@ fn is_claim_missing(claims: &Value, claim: Option<&str>) -> bool {
 
 #[cfg(test)]
 mod tenant_identity_tests {
-    use super::{OidcError, qualify_tenant_group, resolve_tenant_identity};
+    use super::{
+        OidcError, OpaqueValidation, OpenIdDirectory, TokenAccess, TokenContext,
+        qualify_tenant_group, resolve_tenant_identity,
+    };
+    use crate::backend::oidc::{
+        DiscoveryDocument, JwksState, KeySet, OidcConfig, OidcDiscovery, jwks::FetchedKeys,
+    };
+    use parking_lot::RwLock;
     use registry::{
         schema::{
+            enums::OidcUnscopedTokenPolicy,
             prelude::{Object, ObjectType},
             structs::{DkimManagement, Domain},
         },
         types::{datetime::UTCDateTime, id::ObjectId},
     };
     use serde_json::{Value, json};
+    use std::time::Duration;
     use store::{
         RegistryStore,
         registry::write::{RegistryWrite, RegistryWriteResult},
     };
+    use utils::outbound::{OutboundClient, OutboundPolicy, Redirects};
 
     async fn test_registry(case: &str) -> RegistryStore {
         RegistryStore::init(
@@ -685,6 +678,117 @@ mod tenant_identity_tests {
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn validated_claims_use_the_same_binding_for_jwt_and_opaque_tokens() {
+        let registry = test_registry("token-sources").await;
+        let domain = Domain {
+            name: "tenant-a.example".into(),
+            tenant_binding: Some("1001".into()),
+            created_at: UTCDateTime::now(),
+            dkim_management: DkimManagement::Manual,
+            ..Default::default()
+        };
+        let RegistryWriteResult::Success(id) = registry
+            .write(RegistryWrite::insert(&Object::from(domain)))
+            .await
+            .unwrap()
+        else {
+            panic!("could not create test domain");
+        };
+        let ctx = TokenContext {
+            registry: &registry,
+            is_resource: &|_| false,
+            is_first_party: &|_| false,
+        };
+        let mut directory = OpenIdDirectory {
+            config: OidcConfig {
+                issuer_url: "https://idp.example".into(),
+                claim_username: "sub".into(),
+                claim_tenant: Some("tenant".into()),
+                claim_name: None,
+                claim_groups: Some("groups".into()),
+                username_domain: Some("elsewhere.example".into()),
+                allow_invalid_certs: false,
+                outbound_policy: OutboundPolicy::Trusted,
+                accepted_audiences: Box::new([]),
+                opaque_validation: OpaqueValidation::Reject,
+                unscoped_tokens: OidcUnscopedTokenPolicy::Reject,
+                skip_audience_validation: false,
+                allow_id_token_claims: false,
+                lenient_issuer_match: false,
+            },
+            discovery: OidcDiscovery {
+                document: serde_json::from_value::<DiscoveryDocument>(json!({
+                    "issuer": "https://idp.example",
+                    "jwks_uri": "https://idp.example/keys",
+                    "token_endpoint": "https://idp.example/token",
+                    "authorization_endpoint": "https://idp.example/authorize"
+                }))
+                .unwrap(),
+                metadata_url: String::new(),
+                conformance: Default::default(),
+                web_document: Default::default(),
+            },
+            issuers: Box::new([]),
+            http: OutboundClient::new(
+                reqwest::Client::builder(),
+                OutboundPolicy::Trusted,
+                Redirects::None,
+            ),
+            jwks: RwLock::new(JwksState::new(FetchedKeys {
+                keys: KeySet {
+                    keys: Default::default(),
+                },
+                max_age: Duration::ZERO,
+            })),
+            jwks_refresh: Default::default(),
+        };
+
+        let access = TokenAccess::Unrestricted;
+        let claims = json!({
+            "sub": "subject",
+            "tenant": 1001,
+            "groups": ["group"],
+            "email": "other@elsewhere.example"
+        });
+        for jwt in [Some("validated-jwt"), None] {
+            let token = directory
+                .build_token(claims.clone(), access, None, &ctx, jwt)
+                .await
+                .unwrap();
+            assert_eq!(token.account.email, "subject@tenant-a.example");
+            assert_eq!(token.account.groups.unwrap(), ["group@tenant-a.example"]);
+            let binding = token.tenant_binding.unwrap();
+            assert_eq!(binding.domain_id, ObjectId::new(ObjectType::Domain, id));
+            assert_eq!(binding.value, "1001");
+
+            for claims in [
+                json!({"sub": "subject", "tenant": "wrong", "email": "other@elsewhere.example"}),
+                json!({"sub": "subject", "email": "other@elsewhere.example"}),
+                json!({"tenant": 1001, "email": "other@elsewhere.example"}),
+            ] {
+                assert!(matches!(
+                    directory.build_token(claims, access, None, &ctx, jwt).await,
+                    Err(OidcError::AuthorizationFailed(_))
+                ));
+            }
+        }
+
+        directory.config.claim_tenant = None;
+        let token = directory
+            .build_token(
+                json!({"email": "other@elsewhere.example"}),
+                access,
+                None,
+                &ctx,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(token.account.email, "other@elsewhere.example");
+        assert!(token.tenant_binding.is_none());
     }
 
     #[tokio::test]

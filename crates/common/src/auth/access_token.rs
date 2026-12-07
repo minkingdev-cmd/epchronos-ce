@@ -93,11 +93,25 @@ impl Server {
                     .effective_permissions(&account.permissions, role_ids)
                     .await?;
 
+                #[cfg(feature = "enterprise")]
                 let member_of = account
                     .member_group_ids
                     .iter()
                     .map(|m| m.id() as u32)
                     .collect::<Box<[u32]>>();
+                #[cfg(not(feature = "enterprise"))]
+                let member_of = {
+                    let mut member_of = Vec::with_capacity(account.member_group_ids.len());
+                    for &group_id in account.member_group_ids.iter() {
+                        if matches!(
+                            self.registry().object::<Account>(group_id).await?,
+                            Some(Account::Group(group)) if group.domain_id == account.domain_id
+                        ) {
+                            member_of.push(group_id.document_id());
+                        }
+                    }
+                    member_of.into_boxed_slice()
+                };
                 let access_to = AccessTo::from_acl_items(
                     account_id,
                     &member_of,
@@ -524,6 +538,20 @@ impl AccessToken {
         token_scope: Option<TokenScope>,
         remote_ip: IpAddr,
     ) -> trc::Result<Self> {
+        // A replacement account token does not prove the external tenant binding.
+        if matches!(
+            self.token_scope,
+            Some(TokenScope::External {
+                tenant_bound: true,
+                ..
+            })
+        ) && self.revision() != inner.revision()
+        {
+            return Err(trc::AuthEvent::Failed
+                .into_err()
+                .account_id(self.account_id())
+                .details("Tenant-bound OAuth session requires reauthentication"));
+        }
         if self.scope_idx == 0 {
             assert_credential_version(self.inner.credential_version, inner.credential_version)?;
         }

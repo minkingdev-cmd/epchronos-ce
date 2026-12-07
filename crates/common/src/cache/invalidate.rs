@@ -83,6 +83,8 @@ pub struct CacheInvalidationBuilder {
     changes: AHashSet<CacheInvalidation>,
     revoke_oauth_grants: Vec<u32>,
     domain_access_tokens: AHashSet<u32>,
+    #[cfg(not(feature = "enterprise"))]
+    group_access_tokens: AHashSet<u32>,
     // SPDX-SnippetBegin
     // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
     // SPDX-License-Identifier: LicenseRef-SEL
@@ -187,6 +189,11 @@ impl CacheInvalidationBuilder {
 
                 if tenant_changed || roles_changed || permissions_changed {
                     self.invalidate(CacheInvalidation::AccessToken(id));
+                }
+
+                #[cfg(not(feature = "enterprise"))]
+                if tenant_changed {
+                    self.group_access_tokens.insert(id);
                 }
 
                 if was_renamed {
@@ -537,17 +544,37 @@ impl Server {
         }
         // SPDX-SnippetEnd
 
-        for domain_id in std::mem::take(&mut changes.domain_access_tokens) {
-            let account_ids = self
+        let affected_accounts = std::mem::take(&mut changes.domain_access_tokens)
+            .into_iter()
+            .map(|id| (Property::DomainId, id));
+        #[cfg(not(feature = "enterprise"))]
+        let affected_accounts = affected_accounts.chain(
+            std::mem::take(&mut changes.group_access_tokens)
+                .into_iter()
+                .map(|id| (Property::MemberGroupIds, id)),
+        );
+        for (property, id) in affected_accounts {
+            match self
                 .registry()
                 .query::<RoaringBitmap>(
-                    RegistryQuery::new(ObjectType::Account)
-                        .equal(Property::DomainId, u64::from(domain_id)),
+                    RegistryQuery::new(ObjectType::Account).equal(property, u64::from(id)),
                 )
-                .await?;
-            changes
-                .changes
-                .extend(account_ids.into_iter().map(CacheInvalidation::AccessToken));
+                .await
+            {
+                Ok(account_ids) => changes
+                    .changes
+                    .extend(account_ids.into_iter().map(CacheInvalidation::AccessToken)),
+                Err(err) => {
+                    // The registry change has committed; evict stale authorization even
+                    // if the index lookup cannot identify the affected accounts.
+                    self.invalidate_all_local_caches();
+                    self.cluster_broadcast(BroadcastEvent::CacheInvalidateAll)
+                        .await;
+                    return Err(err
+                        .id(u64::from(id))
+                        .details("Failed to resolve access-token invalidations"));
+                }
+            }
         }
         let mut changes = changes.changes;
         if changes.is_empty() {

@@ -186,8 +186,14 @@ pub struct AccessToken {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenScope {
-    Grant { grant_id: u64, scopes: OAuthScopes },
-    External { scopes: OAuthScopes },
+    Grant {
+        grant_id: u64,
+        scopes: OAuthScopes,
+    },
+    External {
+        scopes: OAuthScopes,
+        tenant_bound: bool,
+    },
 }
 
 const _: () = assert!(size_of::<TokenScope>() <= 16);

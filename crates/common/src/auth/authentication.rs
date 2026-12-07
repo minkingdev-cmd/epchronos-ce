@@ -420,12 +420,17 @@ impl Server {
                 Ok(external) => {
                     self.assert_account_directory(&external.account.email, directory)
                         .await?;
-                    let token_scope = match external.access {
-                        TokenAccess::Unrestricted => None,
-                        TokenAccess::Scoped(scopes) => Some(TokenScope::External {
-                            scopes: OAuthScopes::from_external(scopes),
-                        }),
+                    let tenant_bound = external.tenant_binding.is_some();
+                    let scopes = match external.access {
+                        TokenAccess::Unrestricted => OAuthScopes::FULL,
+                        TokenAccess::Scoped(scopes) => OAuthScopes::from_external(scopes),
                     };
+                    let token_scope = (tenant_bound
+                        || external.access != TokenAccess::Unrestricted)
+                        .then_some(TokenScope::External {
+                            scopes,
+                            tenant_bound,
+                        });
                     let expires_in = external.expires_at.map(|exp| exp.saturating_sub(now()));
                     let account_name = CompactString::from(external.account.email.as_str());
                     let access_token = self
