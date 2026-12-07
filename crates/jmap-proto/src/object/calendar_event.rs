@@ -278,6 +278,11 @@ impl<'de> DeserializeArguments<'de> for CalendarEventSetArguments {
             b"epchronos:allOrNothing" => {
                 self.all_or_nothing = map.next_value()?;
             },
+            b"#epchronos:allOrNothing" => {
+                return Err(serde::de::Error::custom(
+                    "#epchronos:allOrNothing is not supported; use epchronos:allOrNothing.",
+                ));
+            },
             _ => {
                 let _ = map.next_value::<serde::de::IgnoredAny>()?;
             }

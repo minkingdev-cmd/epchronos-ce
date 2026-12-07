@@ -1736,11 +1736,29 @@ impl CalendarEventSet for Server {
             let assigned_ids = match context.metadata.commit(self, batch).await {
                 Ok(assigned_ids) => assigned_ids,
                 Err(err) if err.is_assertion_failure() => {
-                    reject_uncommitted(
-                        &mut response,
-                        created_slots.into_create_ids(),
-                        "Another process modified this calendar event, please try again.",
-                    );
+                    if request.arguments.all_or_nothing {
+                        // The counter guard passed, and the store does not identify the failed object.
+                        let not_applied = || {
+                            SetError::new(SetErrorType::NotApplied).with_description(
+                                "The epchronos:allOrNothing unit was aborted at commit.",
+                            )
+                        };
+                        for id in created_slots.into_create_ids() {
+                            response.not_created.append(id, not_applied());
+                        }
+                        for (id, _) in response.updated.drain() {
+                            response.not_updated.set(id, not_applied());
+                        }
+                        for id in response.destroyed.drain(..) {
+                            response.not_destroyed.set(id, not_applied());
+                        }
+                    } else {
+                        reject_uncommitted(
+                            &mut response,
+                            created_slots.into_create_ids(),
+                            "Another process modified this calendar event, please try again.",
+                        );
+                    }
                     return Ok(response);
                 }
                 Err(err) => return Err(err.caused_by(trc::location!())),
