@@ -187,23 +187,18 @@ class Scheduling(Base):
         self.expect(ta, alice.name, target, delivered=False)
 
     def test_s3b_unbound_to_bound_never_delivers(self):
-        """Reverse of s3: an unbound-domain organizer (admin-created account with a password, standalone.example)
-        invites a bound tenant-a attendee (bob): nothing arrives via JMAP or CalDAV. SKIPs if the unbound organizer
-        cannot authenticate, or if the attendee's inbox is not provably readable."""
-        _, bob = self.party("bob")
-        name = "unboundorg" + uid()[3:9]
-        pw = "Pw-" + uid()[3:15]
-        r = reg("x:Account/set", {"create": {"u": {"@type": "User", "name": name, "domainId": self.plain_id,
-                                                    "credentials": [{"@type": "Password", "secret": pw}]}}})
-        if "u" not in r.get("created", {}):
-            self.skipTest("cannot create an unbound-domain organizer with a password: %s" % r)
-        full = "%s@%s" % (name, UNBOUND_A)
-        basic = (full, pw)
-        try:
-            basic_account_id(basic)
-        except (requests.RequestException, KeyError) as e:
-            self.skipTest("the unbound organizer cannot authenticate with basic credentials: %s" % e)
-        self.expect(None, full, bob, delivered=False, org_basic=basic)
+        """Reverse of s3: an unbound-domain organizer invites a bound tenant-a attendee (bob): nothing arrives via
+        JMAP or CalDAV. Accounts in an external (OIDC) directory cannot hold passwords, so the organizer is alice
+        logged in through standalone mode (account <sub>@standalone.example, unbound); bob's tenant-a account is
+        created first in bound mode and observed with the admin credentials. The observer must prove it can read
+        bob's schedule inbox, else SKIP."""
+        _, bob = self.party("bob")                        # bound-mode login: bob@tenant-a account exists
+        bob = Party(bob.name)                             # observed with admin credentials from here on
+        self.standalone_mode(username_domain=UNBOUND_A)
+        ta = token("alice")
+        alice_name = session(ta)["username"]
+        self.assertTrue(alice_name.endswith("@" + UNBOUND_A), alice_name)
+        self.expect(ta, alice_name, bob, delivered=False)
 
     def test_s4_unbound_to_unbound_delivers(self):
         """Two accounts in two unbound domains (standalone mode, upstream behaviour): delivery arrives. The
