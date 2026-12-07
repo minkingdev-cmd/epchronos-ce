@@ -5,5 +5,6 @@ here=$(cd "$(dirname "$0")" && pwd)
 export BB_STATE=${BB_STATE:-$here/.run}
 trap '"$here/ce/down.sh"; "$here/keycloak/down.sh"' EXIT
 "$here/keycloak/up.sh" && "$here/ce/up.sh" || exit 2
-cd "$here" && python3 -m unittest -v "${@:-discover}" 2>&1 | tee "$BB_STATE/last-run.txt"
+cd "$here" || exit 2
+if (($#)); then python3 -m unittest -v "$@"; else python3 -m unittest discover -v; fi 2>&1 | tee "$BB_STATE/last-run.txt"
 exit "${PIPESTATUS[0]}"
