@@ -31,7 +31,7 @@ use mail_builder::{
 use mail_parser::decoders::html::html_to_text;
 use registry::{
     schema::enums::Permission,
-    schema::structs::{Task, TaskCalendarItipContents, TaskCalendarItipMessage},
+    schema::structs::{Domain, Task, TaskCalendarItipContents, TaskCalendarItipMessage},
     types::{EnumImpl, list::List, map::Map},
 };
 use smtp::{
@@ -219,6 +219,37 @@ async fn send_imip(
                     .build()
                     .enforce_permission(Permission::CalendarSchedulingReceive)?;
                 let recipient_info = server.account_info(recipient_id).await?;
+                // Use the task account's primary domain, not the message's From address.
+                let tenant_matches = if let (Some(sender_domain_id), Some(recipient_domain_id)) = (
+                    account_info.account().domain_id(),
+                    recipient_info.account().domain_id(),
+                ) && let Some(domain) = server
+                    .registry()
+                    .object::<Domain>(sender_domain_id.into())
+                    .await?
+                {
+                    sender_domain_id == recipient_domain_id
+                        || server
+                            .domain_binding_matches(
+                                recipient_domain_id.into(),
+                                domain.tenant_binding.as_deref(),
+                            )
+                            .await?
+                } else {
+                    false
+                };
+                if !tenant_matches {
+                    trc::event!(
+                        Calendar(trc::CalendarEvent::ItipMessageError),
+                        AccountId = account_id,
+                        DocumentId = document_id,
+                        From = from.to_owned(),
+                        To = recipient.clone(),
+                        Reason = "Primary domain tenant bindings do not match",
+                    );
+                    return Ok(true);
+                }
+
                 Box::pin(server.itip_ingest(
                     &recipient_info,
                     from,
