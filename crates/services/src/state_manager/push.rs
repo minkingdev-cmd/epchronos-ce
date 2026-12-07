@@ -127,7 +127,6 @@ pub fn spawn_push_manager(inner: Arc<Inner>) -> mpsc::Sender<Event> {
                                             server: subscription,
                                             in_flight: None,
                                             validated_epoch,
-                                            restored_at: None,
                                         },
                                     );
                                 }
@@ -216,12 +215,13 @@ pub fn spawn_push_manager(inner: Arc<Inner>) -> mpsc::Sender<Event> {
                         for account_id in owner_ids {
                             let (server, validated_epoch, loaded) =
                                 load_current_subscriptions(&inner, account_id).await;
-                            let mut restored_at = None;
+                            let cutoff = inner
+                                .cache
+                                .grant_revocations
+                                .last_push_access_change(account_id);
                             let (subscriptions, member_account_ids) = match loaded {
                                 Ok(Some(subscriptions)) => {
-                                    if dropped_owners.remove(&account_id) {
-                                        restored_at = Some(validated_epoch);
-                                    }
+                                    dropped_owners.remove(&account_id);
                                     subscriptions
                                 }
                                 Ok(None) => {
@@ -275,6 +275,7 @@ pub fn spawn_push_manager(inner: Arc<Inner>) -> mpsc::Sender<Event> {
                                             // Update existing subscription
                                             let entry = entry.get_mut();
                                             entry.server = subscription;
+                                            entry.pending.retain_since(cutoff);
                                             entry.validated_epoch = validated_epoch;
                                             if entry.member_account_ids != member_account_ids {
                                                 activate = true;
@@ -311,7 +312,6 @@ pub fn spawn_push_manager(inner: Arc<Inner>) -> mpsc::Sender<Event> {
                                                 server: subscription,
                                                 in_flight: None,
                                                 validated_epoch,
-                                                restored_at,
                                             });
                                         }
                                     }
@@ -447,10 +447,14 @@ pub fn spawn_push_manager(inner: Arc<Inner>) -> mpsc::Sender<Event> {
                             for id in ids.iter() {
                                 if let Some(subscription) = push_servers.get_mut(id) {
                                     if subscription.server.expires > current_time {
-                                        // Do not enqueue notifications published before restoration.
-                                        if subscription
-                                            .restored_at
-                                            .is_some_and(|restored_at| epoch < restored_at)
+                                        // P0: undelivered notifications for an owner published
+                                        // before an actual access change affecting that owner
+                                        // are dropped, even if access has since been restored.
+                                        if epoch
+                                            < inner
+                                                .cache
+                                                .grant_revocations
+                                                .last_push_access_change(id.document_id())
                                         {
                                             continue;
                                         }
@@ -474,7 +478,7 @@ pub fn spawn_push_manager(inner: Arc<Inner>) -> mpsc::Sender<Event> {
                                         if let Some(notification) =
                                             candidate.filter_types(&subscription.server.types)
                                         {
-                                            subscription.pending.push(notification);
+                                            subscription.pending.push(notification, epoch);
                                             let last_request = subscription.last_request.elapsed();
 
                                             if subscription.in_flight.is_none()
@@ -553,6 +557,12 @@ pub fn spawn_push_manager(inner: Arc<Inner>) -> mpsc::Sender<Event> {
                                 }
                                 DeliveryResult::Failure { mut batch, blocked } => {
                                     batch.retain_members(&members.borrow());
+                                    batch.retain_since(
+                                        inner
+                                            .cache
+                                            .grant_revocations
+                                            .last_push_access_change(id.document_id()),
+                                    );
                                     if blocked {
                                         // Put unsent items back before revalidation can prune or drop them.
                                         if subscription.validated_epoch

@@ -131,6 +131,15 @@ impl PushRegistration {
         push_tx: mpsc::Sender<Event>,
         server: Server,
     ) {
+        let cutoff = server
+            .inner
+            .cache
+            .grant_revocations
+            .last_push_access_change(id.document_id());
+        self.pending.retain_since(cutoff);
+        if self.pending.is_empty() {
+            return;
+        }
         let subscription = self.server.clone();
         let push_client = push_client.clone();
         let batch = std::mem::take(&mut self.pending);
@@ -149,7 +158,7 @@ impl PushRegistration {
             let mut blocked = false;
             let mut is_gone = false;
 
-            for notification in batch.notifications {
+            for (notification, published_at) in batch.notifications {
                 match &notification {
                     PushNotification::StateChange(_) | PushNotification::ViewerStateChange(_) => {}
                     PushNotification::CalendarAlert(calendar_alert) => {
@@ -178,7 +187,7 @@ impl PushRegistration {
                         match outcome {
                             PushOutcome::Done => {}
                             PushOutcome::Retry | PushOutcome::Blocked => {
-                                failed.notifications.push(notification);
+                                failed.notifications.push((notification, published_at));
                             }
                             PushOutcome::Gone => is_gone = true,
                         }
@@ -236,7 +245,7 @@ impl PushRegistration {
                                     failed_email_pushes.push(email_push.account_id);
                                 }
                             }
-                            email_notifications.push(notification);
+                            email_notifications.push((notification, published_at));
                         }
                     }
                 }
@@ -245,7 +254,7 @@ impl PushRegistration {
             let mut changed = VecMap::new();
             if members.has_changed().is_ok() {
                 let allowed = members.borrow();
-                for ((recipient, account_id), changes) in &batch.state_changes {
+                for ((recipient, account_id, _), changes) in &batch.state_changes {
                     if allowed.contains(recipient) {
                         let states = changed.get_mut_or_insert(*account_id);
                         for (&data_type, state) in changes {
@@ -309,11 +318,11 @@ impl PushRegistration {
                 }
             }
 
-            failed.notifications.extend(
-                email_notifications
-                    .into_iter()
-                    .filter(|notification| failed_email_pushes.contains(&notification.recipient())),
-            );
+            failed
+                .notifications
+                .extend(email_notifications.into_iter().filter(|(notification, _)| {
+                    failed_email_pushes.contains(&notification.recipient())
+                }));
             let result = if is_gone {
                 if members.has_changed().is_ok()
                     && let Err(err) =

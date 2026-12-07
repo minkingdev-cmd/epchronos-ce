@@ -30,14 +30,14 @@ pub struct PushRegistration {
     pending: PushBatch,
     in_flight: Option<watch::Sender<Vec<u32>>>,
     validated_epoch: RevocationEpoch,
-    restored_at: Option<RevocationEpoch>,
 }
 
 #[derive(Debug, Default)]
 pub struct PushBatch {
-    // A viewer change can be routed to an account other than the payload's account.
-    state_changes: VecMap<(u32, Id), VecMap<DataType, State>>,
-    notifications: Vec<PushNotification>,
+    // Keep the viewer separate from the payload account, and coalesce only within
+    // one publication epoch so an older state cannot displace a fresh one.
+    state_changes: VecMap<(u32, Id, RevocationEpoch), VecMap<DataType, State>>,
+    notifications: Vec<(PushNotification, RevocationEpoch)>,
 }
 
 #[derive(Debug)]
@@ -74,7 +74,7 @@ pub enum DeliveryResult {
 }
 
 impl PushBatch {
-    pub fn push(&mut self, notification: PushNotification) {
+    pub fn push(&mut self, notification: PushNotification, epoch: RevocationEpoch) {
         let recipient = notification.recipient();
         match notification {
             PushNotification::StateChange(state_change)
@@ -83,15 +83,17 @@ impl PushBatch {
                 ..
             }) => {
                 if !state_change.types.is_empty() {
-                    let states = self
-                        .state_changes
-                        .get_mut_or_insert((recipient, Id::from(state_change.account_id)));
+                    let states = self.state_changes.get_mut_or_insert((
+                        recipient,
+                        Id::from(state_change.account_id),
+                        epoch,
+                    ));
                     for data_type in state_change.types {
                         merge_state(states, data_type, state_change.change_id);
                     }
                 }
             }
-            notification => self.notifications.push(notification),
+            notification => self.notifications.push((notification, epoch)),
         }
     }
 
@@ -117,7 +119,14 @@ impl PushBatch {
             .inner
             .retain(|entry| members.contains(&entry.key.0));
         self.notifications
-            .retain(|notification| members.contains(&notification.recipient()));
+            .retain(|(notification, _)| members.contains(&notification.recipient()));
+    }
+
+    fn retain_since(&mut self, cutoff: RevocationEpoch) {
+        self.state_changes
+            .inner
+            .retain(|entry| entry.key.2 >= cutoff);
+        self.notifications.retain(|(_, epoch)| *epoch >= cutoff);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -152,7 +161,7 @@ fn merge_state(states: &mut VecMap<DataType, State>, data_type: DataType, change
 #[cfg(test)]
 mod membership_tests {
     use super::*;
-    use common::ipc::CalendarAlert;
+    use common::{cache::http_auth::GrantRevocations, ipc::CalendarAlert};
     use types::type_state::StateChange;
 
     #[test]
@@ -163,29 +172,63 @@ mod membership_tests {
             change_id: 42,
             types: [DataType::CalendarEvent].into_iter().collect(),
         };
-        batch.push(PushNotification::StateChange(state));
-        batch.push(PushNotification::ViewerStateChange(ViewerStateChange {
-            viewer_id: 2,
-            change: state,
-        }));
+        let epoch = RevocationEpoch::default();
+        batch.push(PushNotification::StateChange(state), epoch);
+        batch.push(
+            PushNotification::ViewerStateChange(ViewerStateChange {
+                viewer_id: 2,
+                change: state,
+            }),
+            epoch,
+        );
         for account_id in [1, 2] {
-            batch.push(PushNotification::CalendarAlert(CalendarAlert {
-                account_id,
-                event_account_id: 1,
-                event_id: 7,
-                recurrence_id: None,
-                uid: "event".into(),
-                alert_id: "alarm".into(),
-            }));
+            batch.push(
+                PushNotification::CalendarAlert(CalendarAlert {
+                    account_id,
+                    event_account_id: 1,
+                    event_id: 7,
+                    recurrence_id: None,
+                    uid: "event".into(),
+                    alert_id: "alarm".into(),
+                }),
+                epoch,
+            );
         }
 
         batch.retain_members(&[1]);
         assert_eq!(
             batch.state_changes.keys().copied().collect::<Vec<_>>(),
-            [(1, Id::from(1u32))],
+            [(1, Id::from(1u32), epoch)],
         );
         assert_eq!(batch.notifications.len(), 1);
-        assert_eq!(batch.notifications[0].recipient(), 1);
+        assert_eq!(batch.notifications[0].0.recipient(), 1);
+    }
+
+    #[tokio::test]
+    async fn pruning_a_retry_keeps_only_states_from_the_current_access_epoch() {
+        let revocations = GrantRevocations::default();
+        let before = revocations.epoch();
+        drop(revocations.begin_change().await);
+        let after = revocations.epoch();
+        let mut retry = PushBatch::default();
+        let mut pending = PushBatch::default();
+        for (batch, epoch, change_id) in [(&mut retry, before, 42), (&mut pending, after, 41)] {
+            batch.push(
+                PushNotification::StateChange(StateChange {
+                    account_id: 1,
+                    change_id,
+                    types: [DataType::CalendarEvent].into_iter().collect(),
+                }),
+                epoch,
+            );
+        }
+
+        pending.merge_failed(retry);
+        pending.retain_since(after);
+        assert_eq!(
+            pending.state_changes.keys().copied().collect::<Vec<_>>(),
+            [(1, Id::from(1u32), after)],
+        );
     }
 }
 

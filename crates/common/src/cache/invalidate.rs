@@ -15,7 +15,7 @@ use ahash::AHashSet;
 use registry::{
     schema::{
         prelude::{Object, ObjectInner, ObjectType, Property},
-        structs::{Account, Credential, DnsManagement, EmailAlias},
+        structs::{Account, Credential, DnsManagement, EmailAlias, Permissions},
     },
     types::{id::ObjectId, list::List},
 };
@@ -82,10 +82,11 @@ impl Inner {
 #[derive(Debug, Default)]
 pub struct CacheInvalidationBuilder {
     changes: AHashSet<CacheInvalidation>,
+    push_access_owners: AHashSet<u32>,
     revoke_oauth_grants: Vec<u32>,
     domain_access_tokens: AHashSet<u32>,
     #[cfg(not(feature = "enterprise"))]
-    group_access_tokens: AHashSet<u32>,
+    group_domain_moves: Vec<(u32, Id, Id)>,
     // SPDX-SnippetBegin
     // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
     // SPDX-License-Identifier: LicenseRef-SEL
@@ -118,8 +119,15 @@ impl CacheInvalidationBuilder {
                 let details_changed =
                     current.locale != new.locale || current.description != new.description;
                 let groups_changed = current.member_group_ids != new.member_group_ids;
+                let membership_changed = groups_changed
+                    && (current.member_group_ids.len() != new.member_group_ids.len()
+                        || !current
+                            .member_group_ids
+                            .iter()
+                            .all(|id| new.member_group_ids.contains(id)));
                 let aliases_changed = current.aliases != new.aliases;
                 let credentials_changed = current.credentials != new.credentials;
+                let issuer_changed = current.oidc_issuer != new.oidc_issuer;
                 if credentials_changed {
                     self.process_credentials_update(id, &current.credentials, &new.credentials);
                 }
@@ -141,11 +149,13 @@ impl CacheInvalidationBuilder {
                 }
 
                 if tenant_changed
-                    || groups_changed
-                    || credentials_changed
-                    || roles_changed
+                    || membership_changed
                     || permissions_changed
+                    || issuer_changed
+                    || (roles_changed && !matches!(new.permissions, Permissions::Replace(_)))
                 {
+                    self.invalidate_push_access(id);
+                } else if credentials_changed || roles_changed || groups_changed {
                     self.invalidate(CacheInvalidation::AccessToken(id));
                 }
 
@@ -188,13 +198,19 @@ impl CacheInvalidationBuilder {
                     self.invalidate_negative_email(&new_object.inner);
                 }
 
-                if tenant_changed || roles_changed || permissions_changed {
+                if tenant_changed
+                    || permissions_changed
+                    || (roles_changed && !matches!(new.permissions, Permissions::Replace(_)))
+                {
+                    self.invalidate_push_access(id);
+                } else if roles_changed {
                     self.invalidate(CacheInvalidation::AccessToken(id));
                 }
 
                 #[cfg(not(feature = "enterprise"))]
                 if tenant_changed {
-                    self.group_access_tokens.insert(id);
+                    self.group_domain_moves
+                        .push((id, current.domain_id, new.domain_id));
                 }
 
                 if was_renamed {
@@ -233,10 +249,13 @@ impl CacheInvalidationBuilder {
                     self.invalidate_negative_email(&new_object.inner);
                 }
 
+                let roles_changed = current.roles != new.roles;
                 if tenant_changed
-                    || current.roles != new.roles
                     || current.permissions != new.permissions
+                    || (roles_changed && !matches!(new.permissions, Permissions::Replace(_)))
                 {
+                    self.invalidate_push_access(id);
+                } else if roles_changed {
                     self.invalidate(CacheInvalidation::AccessToken(id));
                 }
 
@@ -267,6 +286,7 @@ impl CacheInvalidationBuilder {
                     || (matches!(current.dns_management, DnsManagement::Automatic(_))
                         != matches!(new.dns_management, DnsManagement::Automatic(_)))
                     || (current.enable != new.enable)
+                    || (current.tenant_binding != new.tenant_binding)
                 {
                     self.invalidate(CacheInvalidation::Domain(id));
                 }
@@ -385,7 +405,7 @@ impl CacheInvalidationBuilder {
                 });
             }
             ObjectInner::Account(_) => {
-                self.invalidate(CacheInvalidation::AccessToken(id));
+                self.invalidate_push_access(id);
                 self.invalidate(CacheInvalidation::Account(id));
                 self.invalidate(CacheInvalidation::GroupwareResources(id));
                 self.invalidate(CacheInvalidation::MessageCache(id));
@@ -464,6 +484,11 @@ impl CacheInvalidationBuilder {
 
     pub fn invalidate(&mut self, change: CacheInvalidation) {
         self.changes.insert(change);
+    }
+
+    fn invalidate_push_access(&mut self, id: u32) {
+        self.push_access_owners.insert(id);
+        self.invalidate(CacheInvalidation::AccessToken(id));
     }
 
     pub fn process_credentials_update(
@@ -546,26 +571,20 @@ impl Server {
         }
         // SPDX-SnippetEnd
 
-        let affected_accounts = std::mem::take(&mut changes.domain_access_tokens)
-            .into_iter()
-            .map(|id| (Property::DomainId, id));
-        #[cfg(not(feature = "enterprise"))]
-        let affected_accounts = affected_accounts.chain(
-            std::mem::take(&mut changes.group_access_tokens)
-                .into_iter()
-                .map(|id| (Property::MemberGroupIds, id)),
-        );
-        for (property, id) in affected_accounts {
+        for id in std::mem::take(&mut changes.domain_access_tokens) {
             match self
                 .registry()
                 .query::<RoaringBitmap>(
-                    RegistryQuery::new(ObjectType::Account).equal(property, u64::from(id)),
+                    RegistryQuery::new(ObjectType::Account)
+                        .equal(Property::DomainId, u64::from(id)),
                 )
                 .await
             {
-                Ok(account_ids) => changes
-                    .changes
-                    .extend(account_ids.into_iter().map(CacheInvalidation::AccessToken)),
+                Ok(account_ids) => {
+                    for account_id in account_ids {
+                        changes.invalidate_push_access(account_id);
+                    }
+                }
                 Err(err) => {
                     // The registry change has committed; evict stale authorization even
                     // if the index lookup cannot identify the affected accounts.
@@ -576,7 +595,21 @@ impl Server {
                 }
             }
         }
-        let mut changes = changes.changes;
+        #[cfg(not(feature = "enterprise"))]
+        for (group_id, from, to) in std::mem::take(&mut changes.group_domain_moves) {
+            if let Err(err) = self
+                .resolve_group_move(&mut changes, group_id, from, to)
+                .await
+            {
+                self.invalidate_after_resolution_error(change).await;
+                return Err(err);
+            }
+        }
+        let CacheInvalidationBuilder {
+            mut changes,
+            mut push_access_owners,
+            ..
+        } = changes;
         if changes.is_empty() {
             return Ok(());
         }
@@ -594,6 +627,7 @@ impl Server {
             .collect::<Vec<_>>();
         if !role_ids.is_empty() {
             let mut fetched_role_ids = AHashSet::new();
+            let mut linked_accounts = AHashSet::new();
 
             while let Some(role_id) = role_ids.pop() {
                 if fetched_role_ids.insert(role_id) {
@@ -604,18 +638,16 @@ impl Server {
                     {
                         Ok(objects) => objects,
                         Err(err) => {
-                            if change.is_some() {
-                                self.invalidate_after_resolution_error(change).await;
-                            }
+                            self.invalidate_after_resolution_error(change).await;
                             return Err(err);
                         }
                     };
                     for linked_object in linked_objects {
                         match linked_object.object() {
                             ObjectType::Account => {
-                                changes.insert(CacheInvalidation::AccessToken(
-                                    linked_object.id().document_id(),
-                                ));
+                                let id = linked_object.id().document_id();
+                                linked_accounts.insert(id);
+                                changes.insert(CacheInvalidation::AccessToken(id));
                             }
                             // SPDX-SnippetBegin
                             // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
@@ -640,6 +672,18 @@ impl Server {
                     }
                 }
             }
+
+            if let Err(err) = self
+                .resolve_role_push_owners(
+                    &fetched_role_ids,
+                    linked_accounts,
+                    &mut push_access_owners,
+                )
+                .await
+            {
+                self.invalidate_after_resolution_error(change).await;
+                return Err(err);
+            }
         }
 
         let changes = changes.into_iter().collect::<Vec<_>>();
@@ -649,10 +693,99 @@ impl Server {
         } else {
             change
         };
+        if !push_access_owners.is_empty() {
+            self.inner
+                .cache
+                .grant_revocations
+                .record_push_access_changes(push_access_owners);
+        }
         self.apply_local_cache_invalidations(&changes, affects_all);
         drop(change);
         self.cluster_broadcast(BroadcastEvent::CacheInvalidate(changes))
             .await;
+        Ok(())
+    }
+
+    #[cfg(not(feature = "enterprise"))]
+    async fn resolve_group_move(
+        &self,
+        changes: &mut CacheInvalidationBuilder,
+        group_id: u32,
+        from: Id,
+        to: Id,
+    ) -> trc::Result<()> {
+        let members = self
+            .registry()
+            .query::<RoaringBitmap>(
+                RegistryQuery::new(ObjectType::Account).equal(Property::MemberGroupIds, group_id),
+            )
+            .await?;
+        for id in members {
+            changes.invalidate(CacheInvalidation::AccessToken(id));
+            if let Some(Account::User(user)) = self.registry().object::<Account>(id.into()).await?
+                && self.group_domain_visible(user.domain_id, from).await?
+                    != self.group_domain_visible(user.domain_id, to).await?
+            {
+                changes.push_access_owners.insert(id);
+            }
+        }
+        Ok(())
+    }
+
+    async fn resolve_role_push_owners(
+        &self,
+        roles: &AHashSet<u32>,
+        linked_accounts: AHashSet<u32>,
+        owners: &mut AHashSet<u32>,
+    ) -> trc::Result<()> {
+        #[cfg(not(feature = "enterprise"))]
+        {
+            use registry::schema::structs::{Roles, UserRoles};
+
+            let security = &self.core.network.security;
+            let depends_on_role = |default_roles: &[Id]| {
+                default_roles
+                    .iter()
+                    .any(|id| roles.contains(&id.document_id()))
+            };
+            let users = depends_on_role(&security.default_role_ids_user);
+            let admins = depends_on_role(&security.default_role_ids_admin);
+            let groups = depends_on_role(&security.default_role_ids_group);
+            if users || admins || groups {
+                for entry in self.registry().list::<Account>().await? {
+                    let id = entry.id.id().document_id();
+                    let uses_role = match &entry.object {
+                        Account::User(account) => match account.roles {
+                            UserRoles::User => users,
+                            UserRoles::Admin => admins,
+                            UserRoles::Custom(_) => linked_accounts.contains(&id),
+                        },
+                        Account::Group(account) => match account.roles {
+                            Roles::Default => groups,
+                            Roles::Custom(_) => linked_accounts.contains(&id),
+                        },
+                        Account::Resource(account) => match account.roles {
+                            Roles::Default => groups,
+                            Roles::Custom(_) => linked_accounts.contains(&id),
+                        },
+                    };
+                    if uses_role && inherits_roles(&entry.object) {
+                        owners.insert(id);
+                    }
+                }
+                return Ok(());
+            }
+        }
+        for id in linked_accounts {
+            if self
+                .registry()
+                .object::<Account>(id.into())
+                .await?
+                .is_some_and(|account| inherits_roles(&account))
+            {
+                owners.insert(id);
+            }
+        }
         Ok(())
     }
 
@@ -661,6 +794,10 @@ impl Server {
             Some(change) => change,
             None => self.inner.cache.grant_revocations.begin_change().await,
         };
+        self.inner
+            .cache
+            .grant_revocations
+            .record_all_push_access_changes();
         self.clear_all_local_caches();
         drop(change);
         self.cluster_broadcast(BroadcastEvent::CacheInvalidateAll)
@@ -692,6 +829,15 @@ impl Server {
     // SPDX-SnippetEnd
 
     pub(super) fn invalidate_local_auth_caches(&self) {
+        // The core reload calls this while holding its epoch guard.
+        self.inner
+            .cache
+            .grant_revocations
+            .record_all_push_access_changes();
+        self.clear_local_auth_caches();
+    }
+
+    fn clear_local_auth_caches(&self) {
         self.inner.cache.access_tokens.clear();
         self.inner.cache.http_auth.clear();
     }
@@ -713,7 +859,7 @@ impl Server {
         // SPDX-SnippetEnd
         self.inner.cache.accounts.clear();
         self.inner.cache.roles.clear();
-        self.invalidate_local_auth_caches();
+        self.clear_local_auth_caches();
 
         self.inner.cache.emails.clear();
         self.inner.cache.clear_resources();
@@ -899,7 +1045,7 @@ impl Server {
         // SPDX-SnippetEnd
 
         if default_role_changed {
-            self.invalidate_local_auth_caches();
+            self.clear_local_auth_caches();
         } else {
             // Evict derived tokens after their role/domain dependencies.
             for id in &http_auth_accounts.0 {
@@ -1044,6 +1190,15 @@ impl From<CacheInvalidation> for CacheInvalidationBuilder {
     }
 }
 
+fn inherits_roles(account: &Account) -> bool {
+    let permissions = match account {
+        Account::User(account) => &account.permissions,
+        Account::Group(account) => &account.permissions,
+        Account::Resource(account) => &account.permissions,
+    };
+    !matches!(permissions, Permissions::Replace(_))
+}
+
 fn password_secret(credentials: &List<Credential>) -> Option<&str> {
     credentials.iter().find_map(|credential| match credential {
         Credential::Password(password) => Some(password.secret.as_str()),
@@ -1062,6 +1217,38 @@ fn passkey_ids(credentials: &List<Credential>) -> impl Iterator<Item = Id> + '_ 
 
 fn is_passkey_removed(current: &List<Credential>, new: &List<Credential>) -> bool {
     passkey_ids(current).any(|id| !passkey_ids(new).any(|new_id| new_id == id))
+}
+
+#[cfg(test)]
+mod push_access_tests {
+    use super::*;
+    use registry::{schema::structs::UserAccount, types::map::Map};
+
+    #[test]
+    fn only_access_changes_mark_an_owner_for_replay_pruning() {
+        let id = Id::from(7u32);
+        let current = UserAccount {
+            member_group_ids: Map::new(vec![Id::from(10u32), Id::from(11u32)]),
+            ..Default::default()
+        };
+        let old_object = Object::from(Account::User(current.clone()));
+        let mut updated = current;
+        updated.member_group_ids.inner_mut().reverse();
+        updated.description = Some("renamed description".into());
+        updated.set_password("new password hash".into());
+        let mut changes = CacheInvalidationBuilder::default();
+        changes.process_update(
+            id,
+            &old_object,
+            &Object::from(Account::User(updated.clone())),
+        );
+        assert!(changes.push_access_owners.is_empty());
+        assert!(changes.changes.contains(&CacheInvalidation::AccessToken(7)));
+
+        updated.member_group_ids.clear();
+        changes.process_update(id, &old_object, &Object::from(Account::User(updated)));
+        assert_eq!(changes.push_access_owners, AHashSet::from_iter([7]));
+    }
 }
 
 #[cfg(all(test, stalwart_tests))]
