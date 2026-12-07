@@ -244,6 +244,7 @@ fn reload_preserves_authorisation(old: &Core, new: &Core) -> bool {
         && old.storage.auth_config == new.storage.auth_config
         && old.storage.data.is_same(&new.storage.data)
         && old.oauth.oauth_key == new.oauth.oauth_key
+        && old.network.resources == new.network.resources
         && same_roles(
             &old_security.default_role_ids_user,
             &new_security.default_role_ids_user,
