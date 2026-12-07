@@ -67,7 +67,7 @@ pub fn spawn_push_manager(inner: Arc<Inner>) -> mpsc::Sender<Event> {
         let mut last_retry = Instant::now();
         let mut retry_timeout = LONG_1Y_SLUMBER;
         let mut retry_ids = AHashSet::default();
-        let push_client = build_push_client();
+        let push_client = build_push_client(inner.clone());
 
         // Load active subscriptions on startup
         {

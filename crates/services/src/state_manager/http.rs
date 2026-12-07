@@ -13,7 +13,7 @@ use crate::state_manager::{
     DeliveryResult, PushBatch, PushRegistration, merge_state, push::destroy_push_subscription,
 };
 use calcard::jscalendar::JSCalendarDateTime;
-use common::{Server, cache::http_auth::RevocationEpoch, ipc::PushNotification};
+use common::{Inner, Server, cache::http_auth::RevocationEpoch, ipc::PushNotification};
 use compact_str::CompactString;
 use email::push::{PushSubscription, Urgency};
 use jmap_proto::{
@@ -26,9 +26,19 @@ use reqwest::{
     Method, Request, StatusCode, Url,
     header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, LOCATION, REFERER},
 };
-use std::time::Instant;
+use std::{
+    error::Error,
+    fmt,
+    future::Future,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Instant,
+};
 use store::write::now;
 use tokio::sync::{mpsc, watch};
+use tower_layer::layer_fn;
+use tower_service::Service;
 use trc::PushSubscriptionEvent;
 use types::id::Id;
 use utils::{
@@ -40,6 +50,63 @@ use utils::{
 const MAX_ERROR_RESPONSE_LEN: usize = 1024;
 const MAX_REDIRECTS: usize = 4;
 const PUSH_OBJECT_OVERHEAD: usize = 128;
+
+tokio::task_local! {
+    // Reqwest passes only the destination, not request extensions, to the connector.
+    static PUSH_EPOCH: RevocationEpoch;
+}
+
+type BoxError = Box<dyn Error + Send + Sync>;
+
+#[derive(Clone)]
+struct PushAdmission<S> {
+    connector: S,
+    inner: Arc<Inner>,
+}
+
+#[derive(Debug)]
+struct PushNotAuthorised;
+
+impl fmt::Display for PushNotAuthorised {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Webhook push not authorised")
+    }
+}
+
+impl Error for PushNotAuthorised {}
+
+impl<S, Req> Service<Req> for PushAdmission<S>
+where
+    S: Service<Req, Error = BoxError>,
+    S::Future: Send + 'static,
+    S::Response: Send + 'static,
+{
+    type Response = S::Response;
+    type Error = BoxError;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.connector.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: Req) -> Self::Future {
+        let connecting = self.connector.call(request);
+        let inner = self.inner.clone();
+        Box::pin(async move {
+            let connection = connecting.await?;
+            let epoch = PUSH_EPOCH
+                .try_with(|epoch| *epoch)
+                .map_err(|_| PushNotAuthorised)?;
+            // Accepted residual for P0: a race affecting a single delivery attempt per delivery
+            // task that was admitted after connection establishment but not yet transmitted.
+            if inner.cache.grant_revocations.is_current(epoch).await {
+                Ok(connection)
+            } else {
+                Err(PushNotAuthorised.into())
+            }
+        })
+    }
+}
 
 pub(crate) enum PushOutcome {
     Done,
@@ -302,12 +369,16 @@ async fn post_object(
     }
 }
 
-pub(crate) fn build_push_client() -> OutboundClient {
+pub(crate) fn build_push_client(inner: Arc<Inner>) -> OutboundClient {
     OutboundClient::new(
         utils::http::http_client_builder(cfg!(stalwart_tests))
             .retry(reqwest::retry::never())
-            // Hyper can otherwise retry a canceled request on a reused connection.
-            .pool_max_idle_per_host(0),
+            // A reused connection would bypass post-connect admission.
+            .pool_max_idle_per_host(0)
+            .connector_layer(layer_fn(move |connector| PushAdmission {
+                connector,
+                inner: inner.clone(),
+            })),
         OutboundPolicy::PublicOnly,
         Redirects::None,
     )
@@ -370,7 +441,6 @@ pub(crate) async fn http_request(
         .header(CONTENT_TYPE, content_type)
         .body(body)
         .build_split();
-    let revocations = &server.inner.cache.grant_revocations;
     let response = match request {
         Ok(mut request) => {
             let deadline = tokio::time::Instant::now() + server.core.jmap.push_timeout;
@@ -380,10 +450,10 @@ pub(crate) async fn http_request(
                     Some(deadline.saturating_duration_since(tokio::time::Instant::now()));
                 // The body is buffered, so cloning retains it for a possible 307/308.
                 let hop = request.try_clone().expect("buffered push request");
-                let Some(response) = revocations.admit(epoch, || client.execute(hop)).await else {
-                    return PushOutcome::Blocked;
-                };
-                match response.await {
+                match PUSH_EPOCH
+                    .scope(epoch, async { client.execute(hop).await })
+                    .await
+                {
                     Ok(response) => match follow_redirect(
                         &mut request,
                         response.status(),
@@ -443,6 +513,13 @@ pub(crate) async fn http_request(
             }
         }
         Err(err) => {
+            let mut source = err.source();
+            while let Some(cause) = source {
+                if cause.is::<PushNotAuthorised>() {
+                    return PushOutcome::Blocked;
+                }
+                source = cause.source();
+            }
             trc::event!(
                 PushSubscription(PushSubscriptionEvent::Error),
                 Details = "HTTP POST failed",

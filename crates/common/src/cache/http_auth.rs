@@ -137,14 +137,9 @@ impl GrantRevocations {
         self.epoch()
     }
 
-    // C8's pre-connect check: the response future is polled after releasing the lock.
-    pub async fn admit<T>(
-        &self,
-        epoch: RevocationEpoch,
-        hand_off: impl FnOnce() -> T,
-    ) -> Option<T> {
+    pub async fn is_current(&self, epoch: RevocationEpoch) -> bool {
         let _lock = self.change.lock().await;
-        (self.epoch() == epoch).then(hand_off)
+        self.epoch() == epoch
     }
 
     pub async fn begin_change(&self) -> RevocationChange<'_> {
@@ -229,32 +224,24 @@ mod epoch_tests {
     async fn writers_serialize_and_stale_epochs_cannot_admit() {
         let revocations = GrantRevocations::default();
         let initial = revocations.stable_epoch().await;
-        let handoff = revocations.admit(initial, || "admitted").await;
+        assert!(revocations.is_current(initial).await);
         let first = revocations.begin_change().await;
         assert_eq!(revocations.epoch(), RevocationEpoch(1));
+        let stale_admission = revocations.is_current(initial);
+        tokio::pin!(stale_admission);
+        assert!(futures::poll!(stale_admission.as_mut()).is_pending());
         let second = revocations.begin_change();
         tokio::pin!(second);
         assert!(futures::poll!(second.as_mut()).is_pending());
-        {
-            drop(first);
-            let _second = second.await;
-            assert_eq!(revocations.epoch(), RevocationEpoch(3));
-        }
+        drop(first);
 
-        assert_eq!(handoff, Some("admitted"));
-        assert_eq!(revocations.stable_epoch().await, RevocationEpoch(4));
-        assert_eq!(
-            revocations
-                .admit(initial, || panic!("stale admission"))
-                .await,
-            None::<()>
-        );
-        assert_eq!(
-            revocations
-                .admit(revocations.stable_epoch().await, || "current")
-                .await,
-            Some("current")
-        );
+        assert!(!stale_admission.await);
+        let second = second.await;
+        assert_eq!(revocations.epoch(), RevocationEpoch(3));
+        drop(second);
+        let current = revocations.stable_epoch().await;
+        assert_eq!(current, RevocationEpoch(4));
+        assert!(revocations.is_current(current).await);
     }
 }
 

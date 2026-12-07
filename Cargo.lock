@@ -6776,6 +6776,8 @@ dependencies = [
  "store",
  "text-extract",
  "tokio",
+ "tower-layer",
+ "tower-service",
  "trc",
  "types",
  "utils",
