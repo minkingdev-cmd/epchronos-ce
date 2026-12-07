@@ -86,7 +86,10 @@ use jmap_proto::{
     error::set::{SetError, SetErrorType},
     method::set::{SetRequest, SetResponse},
     object::calendar_event,
-    request::{MaybeInvalid, capability::CapabilityIds},
+    request::{
+        MaybeInvalid,
+        capability::{Capability, CapabilityIds},
+    },
     types::state::State,
 };
 use jmap_tools::{Element, JsonPointer, JsonPointerHandler, JsonPointerItem, Key, Map, Value};
@@ -200,6 +203,13 @@ impl CalendarEventSet for Server {
         session: &HttpSessionData,
         using: CapabilityIds,
     ) -> trc::Result<SetResponse<calendar_event::CalendarEvent>> {
+        if request.arguments.all_or_nothing
+            && (request.if_in_state.is_none() || !using.contains(Capability::SetUnit))
+        {
+            return Err(trc::JmapEvent::InvalidArguments.into_err().details(
+                "epchronos:allOrNothing requires ifInState and urn:epchronos:jmap:set-unit in using.",
+            ));
+        }
         let account_id = request.account_id.document_id();
         let locks = self
             .acquire_create_locks(
@@ -1681,6 +1691,36 @@ impl CalendarEventSet for Server {
             }
 
             response.destroyed.push(id);
+        }
+
+        if request.arguments.all_or_nothing
+            && (!response.not_created.is_empty()
+                || !response.not_updated.is_empty()
+                || !response.not_destroyed.is_empty())
+        {
+            let not_applied = || {
+                SetError::new(SetErrorType::ValidationFailed).with_description(
+                    "The epchronos:allOrNothing unit was aborted because an object failed validation.",
+                )
+            };
+            for id in created_slots.into_create_ids() {
+                if !response.not_created.contains_key(&id) {
+                    response.not_created.append(id, not_applied());
+                }
+            }
+            for (id, _) in std::mem::take(&mut response.updated) {
+                let id = MaybeInvalid::Value(id);
+                if !response.not_updated.contains_key(&id) {
+                    response.not_updated.append(id, not_applied());
+                }
+            }
+            for id in response.destroyed.drain(..) {
+                let id = MaybeInvalid::Value(id);
+                if !response.not_destroyed.contains_key(&id) {
+                    response.not_destroyed.append(id, not_applied());
+                }
+            }
+            return Ok(response);
         }
 
         // Write changes

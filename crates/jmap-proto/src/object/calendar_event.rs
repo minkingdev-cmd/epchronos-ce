@@ -120,6 +120,7 @@ pub struct CalendarEventGetArguments {
 #[derive(Debug, Clone, Default)]
 pub struct CalendarEventSetArguments {
     pub send_scheduling_messages: Option<bool>,
+    pub all_or_nothing: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -273,6 +274,9 @@ impl<'de> DeserializeArguments<'de> for CalendarEventSetArguments {
         hashify::fnc_map!(key.as_bytes(),
             b"sendSchedulingMessages" => {
                 self.send_scheduling_messages = map.next_value()?;
+            },
+            b"epchronos:allOrNothing" => {
+                self.all_or_nothing = map.next_value()?;
             },
             _ => {
                 let _ = map.next_value::<serde::de::IgnoredAny>()?;

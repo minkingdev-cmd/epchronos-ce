@@ -169,6 +169,10 @@ pub fn new_session(base_url: impl Into<String>, base_capabilities: &BaseCapabili
         Capability::Stalwart,
         Capabilities::Empty(EmptyCapabilities::default()),
     );
+    session.capabilities.append(
+        Capability::SetUnit,
+        Capabilities::Empty(EmptyCapabilities::default()),
+    );
     session
 }
 
@@ -184,6 +188,7 @@ pub(crate) fn is_calendar_capability(capability: Capability) -> bool {
             | Capability::Quota
             | Capability::WebSocket
             | Capability::Stalwart
+            | Capability::SetUnit
     )
 }
 
@@ -205,9 +210,10 @@ pub fn capability_scopes(capability: Capability) -> OAuthScopes {
         | Capability::EmailPush
         | Capability::Mdn => OAuthScopes::MAIL,
         Capability::Contacts | Capability::ContactsParse => OAuthScopes::CONTACTS,
-        Capability::Calendars | Capability::CalendarsParse | Capability::PrincipalsAvailability => {
-            OAuthScopes::CALENDARS
-        }
+        Capability::Calendars
+        | Capability::CalendarsParse
+        | Capability::PrincipalsAvailability
+        | Capability::SetUnit => OAuthScopes::CALENDARS,
         Capability::FileNode => OAuthScopes::FILES,
         Capability::Stalwart => OAuthScopes::STALWART,
     }
