@@ -7,7 +7,7 @@
 use crate::is_exchange_enabled;
 use common::{
     HttpAuthCache, Server,
-    auth::{AccessToken, AuthRequest, authentication::Authenticated},
+    auth::{AccessToken, AuthRequest, authentication::Authenticated, dpop::invalid_proof},
     cache::http_auth::RevocationEpoch,
     network::limiter::InFlight,
 };
@@ -47,13 +47,17 @@ impl Authenticator for Server {
     ) -> trc::Result<HttpAuthenticated> {
         let revocations = &self.inner.cache.grant_revocations;
         let epoch = revocations.epoch();
-        if let Some((mechanism, token)) = req.authorization() {
+        if let Some(authorization) = authorization_header(req)
+            && let Some((mechanism, token)) = split_authorization(authorization)
+        {
+            let is_dpop = mechanism.eq_ignore_ascii_case("dpop");
             // Read the epoch before checking the core so an old snapshot cannot
             // repopulate the HTTP cache in the new epoch.
             self.assert_authentication_core_current()?;
 
-            // Check if the credentials are cached
-            if let Some(http_cache) = self.inner.cache.http_auth.get(token) {
+            // Include the scheme in the cache key. A credential cached under
+            // Basic must not bypass access-token checks under another scheme.
+            if !is_dpop && let Some(http_cache) = self.inner.cache.http_auth.get(authorization) {
                 // Make sure the revision is still valid
                 if self.inner.cache.http_auth.is_live(&http_cache) {
                     let access_token = AccessToken::renew(
@@ -79,7 +83,7 @@ impl Authenticator for Server {
                 }
 
                 // If the revision is not valid, remove the cached credentials
-                self.inner.cache.http_auth.remove(token);
+                self.inner.cache.http_auth.remove(authorization);
             }
 
             let credentials = if mechanism.eq_ignore_ascii_case("basic") {
@@ -95,7 +99,7 @@ impl Authenticator for Server {
                         .details("Failed to decode Basic auth request.")
                         .caused_by(trc::location!())
                 })?
-            } else if mechanism.eq_ignore_ascii_case("bearer") {
+            } else if is_dpop || mechanism.eq_ignore_ascii_case("bearer") {
                 // Enforce anonymous rate limit
                 self.is_http_anonymous_request_allowed(session.remote_ip)
                     .await?;
@@ -117,33 +121,48 @@ impl Authenticator for Server {
             };
 
             // Authenticate
+            let auth_request =
+                AuthRequest::from_credentials(credentials, session.session_id, session.remote_ip);
             let Authenticated {
                 access_token,
                 expires_in,
-            } = self
-                .authenticate(&AuthRequest::from_credentials(
-                    credentials,
-                    session.session_id,
-                    session.remote_ip,
-                ))
-                .await?;
+            } = if is_dpop {
+                let mut proofs = req.headers().get_all("dpop").iter();
+                let proof = proofs
+                    .next()
+                    .and_then(|proof| proof.to_str().ok())
+                    .filter(|_| proofs.next().is_none())
+                    .ok_or_else(invalid_proof)?;
+                self.authenticate_dpop(
+                    &auth_request,
+                    proof,
+                    req.method().as_str(),
+                    req.uri().path(),
+                )
+                .await?
+            } else {
+                self.authenticate(&auth_request).await?
+            };
 
             // Cache credentials
-            let cache_ttl = expires_in.map_or(self.core.oauth.oauth_expiry_token, |expires_in| {
-                expires_in.min(self.core.oauth.oauth_expiry_token)
-            });
-            revocations.insert(
-                &self.inner.cache.http_auth,
-                token,
-                HttpAuthCache {
-                    account_id: access_token.account_id(),
-                    expires: self.inner.cache.http_auth.expires_in(cache_ttl),
-                    credential_id: access_token.credential_id(),
-                    revision: access_token.revision(),
-                    token_scope: access_token.token_scope(),
-                },
-                epoch,
-            );
+            if !is_dpop {
+                let cache_ttl = expires_in
+                    .map_or(self.core.oauth.oauth_expiry_token, |expires_in| {
+                        expires_in.min(self.core.oauth.oauth_expiry_token)
+                    });
+                revocations.insert(
+                    &self.inner.cache.http_auth,
+                    authorization,
+                    HttpAuthCache {
+                        account_id: access_token.account_id(),
+                        expires: self.inner.cache.http_auth.expires_in(cache_ttl),
+                        credential_id: access_token.credential_id(),
+                        revision: access_token.revision(),
+                        token_scope: access_token.token_scope(),
+                    },
+                    epoch,
+                );
+            }
 
             // Enforce authenticated rate limit
             self.is_http_authenticated_request_allowed(&access_token, session.remote_ip)
@@ -176,10 +195,7 @@ pub trait HttpHeaders {
 
 impl HttpHeaders for HttpRequest {
     fn authorization(&self) -> Option<(&str, &str)> {
-        self.headers()
-            .get(header::AUTHORIZATION)
-            .and_then(|h| h.to_str().ok())
-            .and_then(|h| h.split_once(' ').map(|(l, t)| (l, t.trim())))
+        authorization_header(self).and_then(split_authorization)
     }
 
     fn authorization_basic(&self) -> Option<&str> {
@@ -191,6 +207,18 @@ impl HttpHeaders for HttpRequest {
             }
         })
     }
+}
+
+fn authorization_header(req: &HttpRequest) -> Option<&str> {
+    req.headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|header| header.to_str().ok())
+}
+
+fn split_authorization(header: &str) -> Option<(&str, &str)> {
+    header
+        .split_once(' ')
+        .map(|(scheme, token)| (scheme, token.trim()))
 }
 
 fn decode_plain_auth(token: &str, login: BasicLogin) -> Option<Credentials> {

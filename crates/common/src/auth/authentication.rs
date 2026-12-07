@@ -9,6 +9,7 @@ use crate::{
     auth::{
         AccessToken, AuthRequest, DomainCache, RECOVERY_ADMIN_ID, TokenScope,
         credential::{ApiKey, AppPassword},
+        dpop::{Proof, invalid_proof, invalid_token},
         oauth::{
             GrantType,
             scope::OAuthScopes,
@@ -60,6 +61,39 @@ impl Server {
     }
 
     pub async fn authenticate(&self, req: &AuthRequest) -> trc::Result<Authenticated> {
+        self.authenticate_request(req, None).await
+    }
+
+    pub async fn authenticate_dpop(
+        &self,
+        req: &AuthRequest,
+        jwt: &str,
+        method: &str,
+        path: &str,
+    ) -> trc::Result<Authenticated> {
+        let Credentials::Bearer { token, .. } = &req.credentials else {
+            return Err(invalid_token());
+        };
+        let proof = Proof::verify(
+            jwt,
+            token,
+            method,
+            &self.core.network.http.url_https,
+            path,
+            now(),
+            self.inner.cache.revalidate.started_at_secs(),
+        )
+        .ok_or_else(invalid_proof)?;
+        let authenticated = self.authenticate_request(req, Some(&proof)).await?;
+        proof.consume(now())?;
+        Ok(authenticated)
+    }
+
+    async fn authenticate_request(
+        &self,
+        req: &AuthRequest,
+        dpop: Option<&Proof>,
+    ) -> trc::Result<Authenticated> {
         let epoch = self.inner.cache.grant_revocations.epoch();
         self.assert_authentication_core_current()?;
         let result = match &req.credentials {
@@ -75,7 +109,7 @@ impl Server {
                     expires_in: None,
                 }),
             Credentials::Bearer { username, token } => {
-                self.authenticate_bearer(req, username.as_deref(), token)
+                self.authenticate_bearer(req, username.as_deref(), token, dpop)
                     .await
             }
         };
@@ -395,9 +429,12 @@ impl Server {
         req: &AuthRequest,
         username: Option<&str>,
         token: &str,
+        dpop: Option<&Proof>,
     ) -> trc::Result<Authenticated> {
         // Handle API key authentication
-        if let Some(key) = ApiKey::parse(token) {
+        if dpop.is_none()
+            && let Some(key) = ApiKey::parse(token)
+        {
             return self
                 .validate_credential(
                     key.account_id,
@@ -414,14 +451,16 @@ impl Server {
         }
 
         #[cfg(feature = "dev_mode")]
-        if std::env::var("API_TOKEN_ADMIN").is_ok_and(|admin_token| admin_token == token) {
+        if dpop.is_none()
+            && std::env::var("API_TOKEN_ADMIN").is_ok_and(|admin_token| admin_token == token)
+        {
             return Ok(Authenticated {
                 access_token: AccessToken::new_admin(),
                 expires_in: None,
             });
         }
 
-        if token.starts_with(TOKEN_HEADER) {
+        if dpop.is_none() && token.starts_with(TOKEN_HEADER) {
             return self.authenticate_oauth_token(req, token).await;
         }
 
@@ -435,8 +474,16 @@ impl Server {
         if let Some(directory) = directory
             && directory.has_bearer_token_support()
         {
-            match self.authenticate_external_token(directory, token).await {
+            match self
+                .authenticate_external_token(directory, token, dpop.is_some())
+                .await
+            {
                 Ok(external) => {
+                    match (external.jkt.as_deref(), dpop) {
+                        (None, None) => (),
+                        (Some(jkt), Some(proof)) if proof.matches_binding(jkt) => (),
+                        _ => return Err(invalid_token()),
+                    }
                     self.assert_authentication_core_current()?;
                     self.assert_account_directory(&external.account.email, directory)
                         .await?;
@@ -478,6 +525,10 @@ impl Server {
             }
         }
 
+        if dpop.is_some() {
+            return Err(external_error.unwrap_or_else(invalid_token));
+        }
+
         // Internal OAuth
         match self.authenticate_oauth_token(req, token).await {
             Ok(authenticated) => Ok(authenticated),
@@ -495,6 +546,7 @@ impl Server {
         &self,
         directory: &Directory,
         token: &str,
+        dpop: bool,
     ) -> trc::Result<ExternalToken> {
         let resources = &self.core.network.resources;
         let applications = &self.inner.data.applications;
@@ -504,6 +556,7 @@ impl Server {
                 token,
                 &TokenContext {
                     registry: self.registry(),
+                    dpop,
                     is_resource: &|audience| {
                         let audience = audience.strip_suffix('/').unwrap_or(audience);
                         resources

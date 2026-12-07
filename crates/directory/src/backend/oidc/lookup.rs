@@ -149,6 +149,11 @@ impl OpenIdDirectory {
                     .to_string(),
             )),
             OpaqueValidation::UserInfo => {
+                if ctx.dpop {
+                    return Err(OidcError::TokenValidation(
+                        "DPoP binding requires JWT validation or token introspection".into(),
+                    ));
+                }
                 let access = self.token_access(None, ExternalScopes::NONE, ctx)?;
                 let endpoint = self
                     .discovery
@@ -251,6 +256,18 @@ impl OpenIdDirectory {
         ctx: &TokenContext<'_>,
         jwt: Option<&str>,
     ) -> Result<ExternalToken, OidcError> {
+        let jkt = match claims.get("cnf") {
+            Some(cnf) => Some(
+                cnf.get("jkt")
+                    .and_then(Value::as_str)
+                    .filter(|jkt| !jkt.is_empty())
+                    .ok_or_else(|| {
+                        OidcError::TokenValidation("Invalid token confirmation claim".into())
+                    })?
+                    .to_owned(),
+            ),
+            None => None,
+        };
         // Bind the identity before supplementing JWT profile claims with UserInfo.
         let (username, tenant, missing_username) =
             if let Some(claim) = self.config.claim_tenant.as_deref() {
@@ -276,6 +293,8 @@ impl OpenIdDirectory {
                 )
             };
         let username = if let Some(token) = jwt
+            && jkt.is_none()
+            && !ctx.dpop
             && (username.is_err()
                 || missing_username
                 || is_claim_missing(&claims, self.config.claim_name.as_deref())
@@ -314,6 +333,7 @@ impl OpenIdDirectory {
             tenant_binding,
             access,
             expires_at,
+            jkt,
         })
     }
 
@@ -711,6 +731,7 @@ mod tenant_identity_tests {
         };
         let ctx = TokenContext {
             registry: &registry,
+            dpop: false,
             is_resource: &|_| false,
             is_first_party: &|_| false,
         };

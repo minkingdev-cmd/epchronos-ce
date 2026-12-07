@@ -38,6 +38,7 @@ pub mod access_token;
 pub mod active_script;
 pub mod authentication;
 pub mod credential;
+pub mod dpop;
 pub mod oauth;
 pub mod passkey;
 pub mod permissions;

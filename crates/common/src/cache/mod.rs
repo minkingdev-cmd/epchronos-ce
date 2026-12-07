@@ -69,6 +69,7 @@ pub trait CacheEpoch {
 #[derive(Debug)]
 pub struct RevalidateInterval {
     started_at: Instant,
+    started_at_secs: u64,
     interval: AtomicU64,
 }
 
@@ -78,8 +79,13 @@ impl RevalidateInterval {
     pub fn new(interval: Duration) -> Self {
         RevalidateInterval {
             started_at: Instant::now(),
+            started_at_secs: store::write::now(),
             interval: AtomicU64::new(interval.as_millis() as u64),
         }
+    }
+
+    pub(crate) fn started_at_secs(&self) -> u64 {
+        self.started_at_secs
     }
 
     pub fn set(&self, interval: Duration) {
