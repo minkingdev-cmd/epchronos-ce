@@ -251,5 +251,58 @@ class Batch(unittest.TestCase):
         self.assertEqual(counts["partial"], 0, counts)
         self.assertEqual(counts["success-before"] + counts["success-after(VIOLATION)"], 50, counts)
 
+    def test_14e_commit_stage_abort_leaves_no_partial_creates(self):
+        """W-1 commit-stage failure, no fault injection: an UNGUARDED set (50 creates + update of X) races a small
+        concurrent update of X (JMAP, alternating with CalDAV PUT). If the per-object assertion on X fails inside
+        the commit transaction the whole transaction aborts and none of the 50 uids may exist. Outcomes:
+        aborted-clean, aborted-PARTIAL (violation, asserted 0), committed. If aborted-clean is 0 the abort was
+        never hit: a coverage gap, not a pass."""
+        tok, acct, cal, cpath = self._w1_setup()
+        x = uid()
+        self.assertIn(dav_put(tok, cpath, x, "x0").status_code, (200, 201, 204))
+        x_id = call1(tok, "CalendarEvent/query", {"accountId": acct, "filter": {"uid": x}})["ids"][0]
+        counts = {"aborted-clean": 0, "aborted-PARTIAL": 0, "committed": 0}
+        for i in range(30):
+            guids = [uid() for _ in range(50)]
+            args = {"accountId": acct,
+                    "create": {"g%d" % k: event(u, "g", "2027-04-01T10:00:00", cal) for k, u in enumerate(guids)},
+                    "update": {x_id: {"title": "big%d" % i}}}
+            out = {}
+            delay = (i % 10) * 0.002
+
+            def big():
+                out["big"] = jmap(tok, [("CalendarEvent/set", args)])[0]
+
+            def small():
+                time.sleep(delay)
+                if i % 2:
+                    r = jmap(tok, [("CalendarEvent/set", {"accountId": acct,
+                                                          "update": {x_id: {"title": "small%d" % i}}})])[0]
+                    out["small"] = r[0] == "CalendarEvent/set"
+                else:
+                    out["small"] = dav_put(tok, cpath, x, "small%d" % i).status_code in (200, 201, 204, 412)
+            ts = [threading.Thread(target=f) for f in (big, small)]
+            [t.start() for t in ts]
+            [t.join() for t in ts]
+            name, res, _ = out["big"]
+            present = sum(1 for u in guids if self._titles(tok, acct, [u])[u] is not None)
+            if name != "CalendarEvent/set":
+                counts["aborted-PARTIAL" if present else "aborted-clean"] += 1
+                print("iteration %d: method error %s" % (i, res))
+                continue
+            aborted = x_id in res.get("notUpdated", {}) or bool(res.get("notCreated"))
+            if aborted:
+                counts["aborted-PARTIAL" if present else "aborted-clean"] += 1
+                if i < 40:
+                    print("iteration %d aborted: notUpdated=%s notCreated=%d created=%d present=%d" % (
+                        i, str(res.get("notUpdated"))[:200], len(res.get("notCreated", {})),
+                        len(res.get("created", {})), present))
+            elif len(res.get("created", {})) == 50 and present == 50:
+                counts["committed"] += 1
+            else:
+                counts["aborted-PARTIAL"] += 1
+        print("\n14e commit-stage outcomes (30 iterations):", counts)
+        self.assertEqual(counts["aborted-PARTIAL"], 0, counts)
+
 if __name__ == "__main__":
     unittest.main()
