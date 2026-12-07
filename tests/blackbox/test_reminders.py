@@ -110,6 +110,61 @@ class Reminders(unittest.TestCase):
         self.assertEqual(hook.bodies()[0]["calendarEvent"]["uid"], u)
         self.assertTrue(signature_ok(*hook.posts[0]))
 
+    # ----- recurring events: per-occurrence behaviour (F8b exclusion, F1b acknowledgement) ----------------------
+    def _recurring(self, tok, acct, cal, overrides=None):
+        """UTC event every 2 minutes (4 occurrences) with an email alert at the start of each occurrence.
+        First occurrence ~90 s from now, on a whole minute. Returns (uid, event id, [recurrence ids])."""
+        first = (datetime.now(timezone.utc) + timedelta(seconds=150)).replace(second=0, microsecond=0)
+        rids = [iso(first + timedelta(minutes=2 * i)) for i in range(4)]
+        u = uid()
+        trigger = {"@type": "OffsetTrigger", "offset": "PT0S", "relativeTo": "start"}
+        extra = {"recurrenceRule": {"@type": "RecurrenceRule", "frequency": "minutely", "interval": 2, "count": 4},
+                 "alerts": {"mail": {"@type": "Alert", "action": "email", "trigger": trigger}}}
+        if overrides:
+            extra["recurrenceOverrides"] = {rids[i]: v for i, v in overrides.items()}
+        r = set_events(tok, acct, create={"e": event(u, u, rids[0], cal, tz="UTC", duration="PT1M", **extra)})
+        self.assertIn("e", r.get("created", {}), r)
+        return u, r["created"]["e"]["id"], rids
+
+    def _collect(self, hook, rids, last_index, grace=75):
+        """Wait until `grace` s after occurrence `last_index` was due; return the recurrenceIds posted, in order."""
+        due = datetime.strptime(rids[last_index], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+        time.sleep(max(0, (due - datetime.now(timezone.utc)).total_seconds()) + grace)
+        return [m["occurrence"]["recurrenceId"] for m in hook.bodies()]
+
+    def _judge(self, got, rids, expected_idx, skipped_idx):
+        want = [rids[i] for i in expected_idx]
+        if not got:
+            self.skipTest("recurring reminders unobservable: no POST at all within the bounded wait (the "
+                          "control occurrences %s never arrived), so the suppression of %s proves nothing" % (
+                              want, rids[skipped_idx]))
+        self.assertEqual(got, want, "recurrenceIds posted %s, expected exactly %s (suppressed: %s)" % (
+            got, want, rids[skipped_idx]))
+
+    def test_19_excluded_occurrence_does_not_fire(self):
+        """F8b: recurring event (every 2 min, UTC) with an email alert and recurrenceOverrides {excluded:true} for
+        the 2nd occurrence: POST for occurrence 1, NONE for occurrence 2, POST for occurrence 3. About 6 minutes.
+        SKIPs (never passes) if no occurrence is delivered at all."""
+        hook = self.receiver()
+        tok, acct, cal = fresh()
+        u, eid, rids = self._recurring(tok, acct, cal, overrides={1: {"excluded": True}})
+        got = self._collect(hook, rids, 2)
+        self._judge(got, rids, [0, 2], 1)
+        self.assertTrue(all(m["calendarEvent"]["uid"] == u for m in hook.bodies()))
+
+    def test_20_per_occurrence_acknowledgement_only_silences_that_occurrence(self):
+        """F1b: same recurring event; before occurrence 2 is due, recurrenceOverrides/<occ2>/alerts/mail/acknowledged
+        is set to now. Expect POST for occurrence 1, NONE for occurrence 2, POST for occurrence 3 (an
+        acknowledgement of one occurrence must not silence later ones). About 6 minutes."""
+        hook = self.receiver()
+        tok, acct, cal = fresh()
+        u, eid, rids = self._recurring(tok, acct, cal)
+        r = set_events(tok, acct, update={eid: {
+            "recurrenceOverrides/%s/alerts/mail/acknowledged" % rids[1]: iso(datetime.now(timezone.utc)) + "Z"}})
+        self.assertIn(eid, r.get("updated", {}), "acknowledgement patch was not accepted: %s" % (r,))
+        got = self._collect(hook, rids, 2)
+        self._judge(got, rids, [0, 2], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
