@@ -172,10 +172,39 @@ class Reminders(unittest.TestCase):
         got = self._collect(hook, rids, 2)
         self._judge(got, rids, [0, 2], 1)
 
-    def test_20b_acknowledgement_by_setting_the_whole_property(self):
-        """F1b via update, shape 1: the event has no recurrenceOverrides, so the whole property is set:
-        "recurrenceOverrides": {<occ2>: {"alerts/mail/acknowledged": <now>}} (a deeper path would be invalidPatch by
-        RFC 8620 5.3: every segment before the last must exist). Expect POST for 1 and 3, NONE for 2."""
+    def _acked_alert(self):
+        trigger = {"@type": "OffsetTrigger", "offset": "PT0S", "relativeTo": "start"}
+        return {"@type": "Alert", "action": "email", "trigger": trigger,
+                "acknowledged": iso(datetime.now(timezone.utc)) + "Z"}
+
+    def test_20b_acknowledgement_by_update_whole_property(self):
+        """F1b via update, shape 1: the event has no recurrenceOverrides, so the whole property is set, with the
+        occurrence carrying its own alert: {<occ2>: {"alerts/mail": <alert with acknowledged>}}. (A deeper patch
+        path would be invalidPatch, RFC 8620 5.3.) Expect POST for 1 and 3, NONE for 2."""
+        hook = self.receiver()
+        tok, acct, cal = fresh()
+        u, eid, rids = self._recurring(tok, acct, cal)
+        r = set_events(tok, acct, update={eid: {"recurrenceOverrides": {rids[1]: {"alerts/mail": self._acked_alert()}}}})
+        self.assertIn(eid, r.get("updated", {}), "update was not accepted: %s" % (r,))
+        got = self._collect(hook, rids, 2)
+        self._judge(got, rids, [0, 2], 1)
+
+    def test_20c_acknowledgement_by_update_patch_into_existing_overrides(self):
+        """F1b via update, shape 2: the event is created with an unrelated override (occurrence 3 retitled), then
+        "recurrenceOverrides/<occ2>" is patched with {"alerts/mail": <alert with acknowledged>}. Expect POST for 1
+        and 3, NONE for 2."""
+        hook = self.receiver()
+        tok, acct, cal = fresh()
+        u, eid, rids = self._recurring(tok, acct, cal, overrides={2: {"title": "x"}})
+        r = set_events(tok, acct, update={eid: {"recurrenceOverrides/%s" % rids[1]: {"alerts/mail": self._acked_alert()}}})
+        self.assertIn(eid, r.get("updated", {}), "acknowledgement patch was not accepted: %s" % (r,))
+        got = self._collect(hook, rids, 2)
+        self._judge(got, rids, [0, 2], 1)
+
+    def test_20d_inherited_alert_acknowledgement_pointer_in_update(self):
+        """Documents native semantics (contract section 12): in an update, an occurrence patch that only sets
+        "alerts/mail/acknowledged" on an alert the occurrence inherits is not stored as an occurrence
+        acknowledgement. Captures what is stored and what fires; expected: all three occurrences post."""
         hook = self.receiver()
         tok, acct, cal = fresh()
         u, eid, rids = self._recurring(tok, acct, cal)
@@ -183,21 +212,7 @@ class Reminders(unittest.TestCase):
             rids[1]: {"alerts/mail/acknowledged": iso(datetime.now(timezone.utc)) + "Z"}}}})
         self.assertIn(eid, r.get("updated", {}), "update was not accepted: %s" % (r,))
         got = self._collect(hook, rids, 2)
-        self._judge(got, rids, [0, 2], 1)
-
-    def test_20c_acknowledgement_by_patch_into_existing_overrides(self):
-        """F1b via update, shape 2: the event is created with an unrelated override (occurrence 3 retitled), then
-        "recurrenceOverrides/<occ2>" is patched with {"alerts/mail/acknowledged": <now>}. Expect POST for 1 and 3,
-        NONE for 2."""
-        hook = self.receiver()
-        tok, acct, cal = fresh()
-        u, eid, rids = self._recurring(tok, acct, cal, overrides={2: {"title": "x"}})
-        r = set_events(tok, acct, update={eid: {"recurrenceOverrides/%s" % rids[1]: {
-            "alerts/mail/acknowledged": iso(datetime.now(timezone.utc)) + "Z"}}})
-        self.assertIn(eid, r.get("updated", {}), "acknowledgement patch was not accepted: %s" % (r,))
-        got = self._collect(hook, rids, 2)
-        self._judge(got, rids, [0, 2], 1)
-
+        self._judge(got, rids, [0, 1, 2], 1)
 
 if __name__ == "__main__":
     unittest.main()
