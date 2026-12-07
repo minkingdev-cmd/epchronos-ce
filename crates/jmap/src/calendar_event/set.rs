@@ -932,7 +932,6 @@ impl CalendarEventSet for Server {
             let mut is_user_data_only = false;
             let mut is_stored_event = false;
             let mut personal_updated = None;
-            let mut dropped_overrides = Vec::new();
             if !is_owner {
                 let user_data = UserDataUpdate {
                     account_id: personal_id,
@@ -988,14 +987,13 @@ impl CalendarEventSet for Server {
                     }
                 }
             } else if is_per_user_change {
-                let mut event = if is_metadata_changed {
-                    previous_event.clone()
-                } else {
-                    std::mem::take(&mut previous_event)
-                };
-                dropped_overrides = event.copy_user_data(&new_content.data.event);
-                new_content.data.event = event;
-                is_user_data_only = !is_metadata_changed;
+                // Copying user data onto the stored event would drop overrides that only the
+                // update creates; such an update keeps the new event, as on creation.
+                let mut event = previous_event.clone();
+                if event.copy_user_data(&new_content.data.event).is_empty() {
+                    new_content.data.event = event;
+                    is_user_data_only = !is_metadata_changed;
+                }
             }
 
             // Assign an organizer when participants were added to an event that had none
@@ -1483,24 +1481,6 @@ impl CalendarEventSet for Server {
             update.succeed(&mut response);
             if let (Some(base_id), Some(server_set)) = (update.base_id(), server_set) {
                 response.add_server_set_properties(base_id, server_set);
-            }
-            if let Some(base_id) = update.base_id().filter(|_| !dropped_overrides.is_empty()) {
-                response.add_server_set_properties(
-                    base_id,
-                    dropped_overrides.into_iter().map(|recurrence_id| {
-                        (
-                            JSCalendarProperty::Pointer(JsonPointer::new(vec![
-                                JsonPointerItem::Key(Key::Property(
-                                    JSCalendarProperty::RecurrenceOverrides,
-                                )),
-                                JsonPointerItem::Key(Key::Property(JSCalendarProperty::DateTime(
-                                    JSCalendarDateTime::new(recurrence_id, true),
-                                ))),
-                            ])),
-                            Value::Null,
-                        )
-                    }),
-                );
             }
             if let (Some(base_id), Some(updated)) = (update.base_id(), personal_updated) {
                 response.add_server_set_property(
