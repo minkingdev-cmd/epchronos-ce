@@ -1112,9 +1112,9 @@ impl RegistrySet for Server {
 
             ObjectType::Task => task_set(set).await.map(|set| set.into_response()),
 
-            ObjectType::MailRule => super::mapping::mail_rule::mail_rule_set(set)
-                .await
-                .map(|set| set.into_response()),
+            ObjectType::MailRule => Err(trc::JmapEvent::Forbidden
+                .into_err()
+                .details("MailRule is not available in this edition.")),
 
             ObjectType::BlockedSender => {
                 super::mapping::sender_list::sender_list_set(set, SenderListKind::Blocked)

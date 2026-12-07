@@ -267,9 +267,9 @@ impl RegistryGet for Server {
             | ObjectType::AccountPassword
             | ObjectType::AppPassword
             | ObjectType::Passkey => account_get(get).await.map(|get| get.into_response()),
-            ObjectType::MailRule => crate::registry::mapping::mail_rule::mail_rule_get(get)
-                .await
-                .map(|get| get.into_response()),
+            ObjectType::MailRule => Err(trc::JmapEvent::Forbidden
+                .into_err()
+                .details("MailRule is not available in this edition.")),
             ObjectType::BlockedSender => {
                 crate::registry::mapping::sender_list::sender_list_get(get, SenderListKind::Blocked)
                     .await
