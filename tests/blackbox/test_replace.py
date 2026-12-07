@@ -5,7 +5,9 @@ import time
 import unittest
 from datetime import datetime, timedelta, timezone
 
-from lib import (CAL_USING, Receiver, account_id, call1, event, jmap, new_calendar, set_events, token, uid)
+import lib
+from lib import (CAL_USING, Receiver, account_id, call1, dav, event, jmap, new_calendar, session, set_events,
+                 token, uid)
 
 UNIT = "urn:epchronos:jmap:set-unit"
 AON = "epchronos:allOrNothing"
@@ -235,25 +237,88 @@ class Replace(unittest.TestCase):
                 self.assertEqual(res["destroyed"], [f.id["D"]])
                 self.assertFalse(res.get("notDestroyed"))
 
+    def _itip_observer(self, bob_tok, bob_acct):
+        """Returns a function giving (schedule-inbox resource count, uids visible in bob's calendars is queried
+        separately). Inbox = RFC 6638 schedule-inbox-URL of bob's CalDAV home, found by PROPFIND."""
+        import re
+        from urllib.parse import quote
+        user = quote(session(bob_tok)["username"])
+        xml = {"Content-Type": "application/xml"}
+        r = dav(bob_tok, "PROPFIND", "/dav/cal/%s/" % user, headers={**xml, "Depth": "0"}, data=(
+            '<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop>'
+            '<c:schedule-inbox-URL/></d:prop></d:propfind>'))
+        m = re.search(r"schedule-inbox-URL>\s*<[^>]*href>([^<]+)<", r.text)
+        inbox = m.group(1) if m else None
+
+        def observe(u):
+            n = None
+            if inbox:
+                rr = dav(bob_tok, "PROPFIND", inbox, headers={**xml, "Depth": "1"}, data=(
+                    '<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:getetag/></d:prop></d:propfind>'))
+                n = rr.text.count("<D:response>") if rr.status_code == 207 else None
+            in_cal = bool(call1(bob_tok, "CalendarEvent/query", {"accountId": bob_acct, "filter": {"uid": u}})["ids"])
+            return n, in_cal
+        return observe, inbox
+
+    def _with_attendee(self, cand, org, bob):
+        cand["participants"] = {
+            "o": {"@type": "Participant", "name": "org", "email": org, "roles": {"owner": True},
+                  "sendTo": {"imip": "mailto:" + org}, "participationStatus": "accepted"},
+            "a": {"@type": "Participant", "name": "att", "email": bob, "roles": {"attendee": True},
+                  "sendTo": {"imip": "mailto:" + bob}, "participationStatus": "needs-action",
+                  "expectReply": True}}
+        cand["replyTo"] = {"imip": "mailto:" + org}
+        return cand
+
     def test_r9_aborted_unit_has_no_alarm_or_scheduling_effect(self):
-        """An aborted unit whose (valid) candidate carries an email alert ~45 s ahead must not fire the alarm.
-        Observation: the reminder webhook receiver (lib.Receiver). Limits: the harness has no SMTP sink, so an
-        iTIP message is not directly observable; we assert that the candidate does not exist (no event, hence no
-        scheduling state) after the abort. Takes about 100 s."""
+        """An aborted unit must have no alarm and no iTIP effect. CE has no SMTP; it delivers iTIP to LOCAL
+        attendees internally (RFC 6638 inbox/calendar), so the attendee is a second user (bob, same tenant).
+        Positive control: a successful unit with the participant candidate delivers to bob (schedule inbox count
+        grows or the uid appears in bob's calendar within 30 s; otherwise SKIP "internal iTIP not observable").
+        Aborted unit (same shape + a failing destroy; candidate also has an email alert ~45 s ahead): bob's inbox
+        and calendar get nothing and the reminder webhook (lib.Receiver) stays silent for 100 s.
+        CE applies no participant policy, so accepting such a candidate is expected."""
         f = self.f
+        bob = token("bob")
+        bob_acct = account_id(bob)
+        org = session(self.tok)["username"]
+        att = session(bob)["username"]
+        observe, inbox = self._itip_observer(bob, bob_acct)
+
+        # positive control
+        ctl_uid = uid()
+        n0, _ = observe(ctl_uid)
+        ctl = self._with_attendee(event(ctl_uid, "control", "2027-07-01T10:00:00", f.cal), org, att)
+        name, res = unit_set(self.tok, self.acct, {"ifInState": state(self.tok, self.acct), AON: True,
+                                                    "create": {"c": ctl}})
+        self.assertEqual((name, "c" in res.get("created", {})), ("CalendarEvent/set", True), res)
+
+        def delivered():
+            n, in_cal = observe(ctl_uid)
+            return in_cal or (n is not None and n0 is not None and n > n0)
+        if not lib.wait_for(delivered, 30, 1.0):
+            self.skipTest("internal iTIP not observable (inbox=%s): no delivery to the local attendee after a "
+                          "successful unit" % inbox)
+
+        # aborted unit
         hook = Receiver()
         try:
+            n_before, _ = observe(f.u["C"])
             when = datetime.now(timezone.utc) + timedelta(seconds=45)
             alert = {"@type": "Alert", "action": "email",
                      "trigger": {"@type": "AbsoluteTrigger", "when": when.strftime("%Y-%m-%dT%H:%M:%SZ")}}
             cand = event(f.u["C"], "ghost", (datetime.now(timezone.utc) + timedelta(minutes=10)).strftime(
                 "%Y-%m-%dT%H:%M:%S"), f.cal, tz="UTC", alerts={"a": alert})
+            self._with_attendee(cand, org, att)
             before = f.snapshot()
             name, res = unit_set(self.tok, self.acct, {
                 "ifInState": before["state"], AON: True, "create": {"c": cand}, "destroy": ["does-not-exist"]})
             self.assertEqual(name, "CalendarEvent/set", res)
             self.assertEqual(res["notCreated"]["c"]["type"], NOT_APPLIED)
             self.assertFalse(hook.wait(1, 100), "alarm fired for an aborted unit: %r" % hook.bodies())
+            n_after, in_cal = observe(f.u["C"])
+            self.assertFalse(in_cal, "aborted unit's candidate reached the attendee's calendar")
+            self.assertEqual(n_after, n_before, "aborted unit delivered an iTIP message to the attendee inbox")
             self.assert_unchanged(before)
         finally:
             hook.close()
