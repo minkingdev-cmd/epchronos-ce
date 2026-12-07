@@ -432,7 +432,18 @@ pub(crate) struct QueueParams<'x, 'y> {
 
 impl MessageWrapper {
     #[must_use]
+    #[allow(unreachable_code, unused_mut)]
     pub(crate) async fn queue<'x, 'y>(mut self, mut params: QueueParams<'x, 'y>) -> QueueOutcome {
+        // Outbound queue is disabled: refuse unconditionally, never write a spool entry.
+        trc::error!(
+            EventType::Server(ServerEvent::ThreadError)
+                .into_err()
+                .details("Outbound queue is disabled, message refused.")
+                .span_id(params.session_id)
+                .caused_by(trc::location!())
+        );
+        return QueueOutcome::Failed;
+
         // Encrypt and sign the copies of recipients with a known key
         let mut encryption = if params.server.core.email.gateway_outbound_enabled() {
             match Box::pin(params.server.encrypt_recipients(&self, &params)).await {
