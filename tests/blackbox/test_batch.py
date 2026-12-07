@@ -1,5 +1,6 @@
 """Batch and consistency (contract sections 8, 9, 10)."""
 import threading
+import time
 import unittest
 
 from lib import (account_id, call1, dav_calendar_path, dav_delete, dav_put, event, jmap, new_calendar,
@@ -149,72 +150,106 @@ class Batch(unittest.TestCase):
                 self.assertEqual(t[ev["third"]], "third", "guarded update leaked")
                 self.assertEqual(t[comp_uid], comp_title, "competing write not visible")
 
-    def _w1_race(self, guarded, iters=20):
+    def _created_since(self, tok, acct, since):
+        """All ids reported as created by CalendarEvent/changes since `since`, following paging."""
+        ids = set()
+        for _ in range(1000):
+            name, res, _ = jmap(tok, [("CalendarEvent/changes", {"accountId": acct, "sinceState": since,
+                                                                   "maxChanges": 20})])[0]
+            self.assertEqual(name, "CalendarEvent/changes", "changes failed (%s): cannot evaluate ordering" % (res,))
+            ids.update(res.get("created", []))
+            if not res.get("hasMoreChanges"):
+                return ids
+            since = res["newState"]
+        self.fail("changes paging did not terminate")
+
+    def _w1_race(self, guarded, iters=50, n_creates=50):
         tok, acct, cal, cpath = self._w1_setup()
         target = uid()
         set_events(tok, acct, create={"t": event(target, "t0", "2027-03-01T10:00:00", cal)})
         target_id = call1(tok, "CalendarEvent/query", {"accountId": acct, "filter": {"uid": target}})["ids"][0]
-        counts = {"success": 0, "stateMismatch": 0}
+        counts = {"success-before": 0, "success-after(VIOLATION)": 0, "stateMismatch": 0, "partial": 0,
+                  "unguarded-ok": 0, "jmap-iterations": 0}
         cur = "t0"
         for i in range(iters):
             state = self._state(tok, acct)
-            u1, u2, uc = uid(), uid(), uid()
+            guids = [uid() for _ in range(n_creates)]
+            uc = uid()
+            use_jmap = i % 2 == 1
             args = {"accountId": acct,
-                    "create": {"a": event(u1, "g1", "2027-04-01T10:00:00", cal),
-                               "b": event(u2, "g2", "2027-04-02T10:00:00", cal)},
+                    "create": {"g%d" % k: event(u, "g", "2027-04-01T10:00:00", cal) for k, u in enumerate(guids)},
                     "update": {target_id: {"title": "t%d" % (i + 1)}}}
             if guarded:
                 args["ifInState"] = state
-            out, barrier = {}, threading.Barrier(2)
+            out = {}
 
             def g():
-                barrier.wait()
                 out["g"] = jmap(tok, [("CalendarEvent/set", args)])[0]
 
             def w():
-                barrier.wait()
-                if i % 2 == 0:
-                    out["w"] = dav_put(tok, cpath, uc, "w").status_code in (200, 201, 204)
-                else:
+                time.sleep(0.003)  # start a few ms after the guarded request is sent
+                if use_jmap:
                     r = set_events(tok, acct, create={"c": event(uc, "w", "2027-04-03T10:00:00", cal)})
                     out["w"] = "c" in r.get("created", {})
+                    out["Y"] = r.get("newState")
+                else:
+                    out["w"] = dav_put(tok, cpath, uc, "w").status_code in (200, 201, 204)
             ts = [threading.Thread(target=f) for f in (g, w)]
             [t.start() for t in ts]
             [t.join() for t in ts]
             self.assertTrue(out["w"], "unguarded competing write failed (iteration %d)" % i)
             name, res, _ = out["g"]
-            t = self._titles(tok, acct, [u1, u2, target, uc])
-            self.assertEqual(t[uc], "w", "competing write missing")
-            if name == "CalendarEvent/set" and not res.get("notCreated") and not res.get("notUpdated"):
-                counts["success"] += 1
-                self.assertEqual((t[u1], t[u2], t[target]), ("g1", "g2", "t%d" % (i + 1)), "partial: %s" % (res,))
+            counts["unguarded-ok"] += 1
+            counts["jmap-iterations"] += use_jmap
+            titles = self._titles(tok, acct, guids + [target, uc])
+            self.assertEqual(titles[uc], "w", "competing write missing")
+            n_present = sum(1 for u in guids if titles[u] is not None)
+            full = (res.get("created") and len(res["created"]) == n_creates and not res.get("notCreated")
+                    and not res.get("notUpdated")) if name == "CalendarEvent/set" else False
+            if full:
+                if n_present != n_creates or titles[target] != "t%d" % (i + 1):
+                    counts["partial"] += 1
+                    continue
                 cur = "t%d" % (i + 1)
+                if use_jmap and out.get("Y"):
+                    created = self._created_since(tok, acct, out["Y"])
+                    gids = {v["id"] for v in res["created"].values()}
+                    if created & gids:
+                        counts["success-after(VIOLATION)"] += 1
+                        continue
+                counts["success-before"] += 1
             elif guarded and name == "error" and res.get("type") == "stateMismatch":
-                counts["stateMismatch"] += 1
-                self.assertEqual((t[u1], t[u2]), (None, None), "PARTIAL: creates leaked after stateMismatch")
-                self.assertEqual(t[target], cur, "PARTIAL: update leaked after stateMismatch")
+                if n_present != 0 or titles[target] != cur:
+                    counts["partial"] += 1
+                else:
+                    counts["stateMismatch"] += 1
             else:
-                self.fail("unexpected guarded result (iteration %d): %s %s" % (i, name, res))
+                counts["partial"] += 1
+                print("unexpected guarded result (iteration %d): %s %s" % (i, name, str(res)[:300]))
         return counts
 
     def test_14c_racing_distinct_event_writers_guarded(self):
-        """W-1 guarantee, racing part: 20 iterations of a guarded set (2 creates + 1 update, ifInState=S) racing
-        an unguarded write of a different new event (alternating CalDAV PUT / JMAP create). Per iteration the
-        competing write succeeds and the guarded result is all-applied or stateMismatch with nothing applied.
-        Black-box timing cannot force the commit-window interleaving (staleness arising after the request-start
-        check but before commit); that window is covered by the independent code review, not by this test.
-        Outcome counts are printed."""
+        """W-1 guarantee, racing part: 50 iterations; a guarded set (ifInState=S, 50 creates + 1 update) races an
+        unguarded write of a different new event (alternating CalDAV PUT / JMAP create) started ~3 ms later.
+        Invariant: guarded result is all-applied or stateMismatch with nothing applied (no partial). On JMAP-
+        competitor iterations with a guarded success, CalendarEvent/changes since the competitor's newState Y
+        must not list any guarded-created id: if it does, the guarded commit landed after a competing commit that
+        followed S, which a correct atomic ifInState check forbids (VIOLATION). Black-box timing cannot force
+        the commit-window interleaving; counts show how often it was hit. The window itself is covered by the
+        independent code review."""
         counts = self._w1_race(True)
-        print("\nW-1 racing guarded outcomes (20 iterations):", counts)
+        print("\nW-1 racing guarded outcomes:", counts)
+        self.assertEqual(counts["success-after(VIOLATION)"], 0, counts)
+        self.assertEqual(counts["partial"], 0, counts)
 
     def test_14d_racing_unguarded_unchanged(self):
-        """W-1 regression: the same racing pattern WITHOUT ifInState; every write succeeds and nothing
-        returns stateMismatch."""
+        """W-1 regression: the same racing pattern WITHOUT ifInState; every write succeeds, none returns
+        stateMismatch, nothing is partial."""
         counts = self._w1_race(False)
-        print("\nW-1 racing unguarded outcomes (20 iterations):", counts)
-        self.assertEqual(counts["stateMismatch"], 0)
-        self.assertEqual(counts["success"], 20)
-
+        print("\nW-1 racing unguarded outcomes:", counts)
+        self.assertEqual(counts["stateMismatch"], 0, counts)
+        self.assertEqual(counts["partial"], 0, counts)
+        self.assertEqual(counts["success-before"] + counts["success-after(VIOLATION)"], 50, counts)
 
 if __name__ == "__main__":
     unittest.main()
