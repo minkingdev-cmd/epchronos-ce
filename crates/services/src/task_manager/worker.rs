@@ -330,7 +330,7 @@ async fn with_lease(
 
 async fn execute(server: &Server, task: &Task, server_instance: Arc<ServerInstance>) -> Outcome {
     match task {
-        Task::CalendarAlarmEmail(task) => server.send_email_alarm(task, server_instance).await,
+        Task::CalendarAlarmEmail(task) => server.send_email_alarm(task).await,
         Task::CalendarAlarmNotification(task) => server.send_display_alarm(task).await,
         Task::CalendarItipMessage(task) => server.send_imip(task, server_instance).await,
         Task::MergeThreads(task) => server.merge_threads(task).await,

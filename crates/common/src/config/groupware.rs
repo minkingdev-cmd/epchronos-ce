@@ -5,6 +5,7 @@
  */
 
 use crate::storage::dav::canonical_calcard_segment;
+use aws_lc_rs::hmac;
 use calcard::vcard::VCardVersion;
 use registry::schema::{
     enums::VCardVersion as RegistryVCardVersion,
@@ -13,9 +14,14 @@ use registry::schema::{
         Sharing, SystemSettings, WebDav,
     },
 };
-use std::str::FromStr;
+use std::{env, str::FromStr, time::Duration};
 use store::registry::bootstrap::Bootstrap;
-use utils::template::Template;
+use utils::{
+    http::http_client_builder,
+    outbound::{OutboundClient, OutboundPolicy, Redirects},
+    template::Template,
+    text::hex_encode,
+};
 
 pub const DISPLAY_NAME_ACCOUNT: &str = "{account}";
 
@@ -47,6 +53,7 @@ pub struct GroupwareConfig {
     pub alarms_from_name: String,
     pub alarms_from_email: Option<String>,
     pub alarms_template: Template<CalendarTemplateVariable>,
+    pub reminder: Option<ReminderConfig>,
     pub itip_enabled: bool,
     pub itip_auto_add: bool,
     pub itip_inbound_max_ical_size: usize,
@@ -71,6 +78,48 @@ pub struct GroupwareConfig {
     pub max_shares_per_item: usize,
     pub allow_directory_query: bool,
     pub list_mailing_lists: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReminderConfig {
+    pub url: String,
+    pub client: OutboundClient,
+    // The HMAC key's Debug implementation exposes only the algorithm.
+    key: hmac::Key,
+}
+
+impl ReminderConfig {
+    fn from_env() -> Option<Self> {
+        let url = env::var("EPCHRONOS_REMINDER_URL").ok()?;
+        let secret = env::var("EPCHRONOS_REMINDER_SECRET").ok()?;
+        if url.is_empty() || secret.is_empty() {
+            return None;
+        }
+        let policy = if env::var("EPCHRONOS_REMINDER_ALLOW_INTERNAL").as_deref() == Ok("true") {
+            OutboundPolicy::Trusted
+        } else {
+            OutboundPolicy::PublicOnly
+        };
+        Some(Self {
+            url,
+            client: OutboundClient::new(
+                http_client_builder(false)
+                    .timeout(Duration::from_secs(30))
+                    .retry(reqwest::retry::never())
+                    .http1_title_case_headers(),
+                policy,
+                Redirects::None,
+            ),
+            key: hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes()),
+        })
+    }
+
+    pub fn signature(&self, body: &[u8]) -> String {
+        format!(
+            "sha256={}",
+            hex_encode(hmac::sign(&self.key, body).as_ref())
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Hash)]
@@ -160,6 +209,7 @@ impl GroupwareConfig {
                 "/../../resources/html-templates/calendar-alarm.html.min"
             )))
             .expect("Failed to parse calendar template"),
+            reminder: ReminderConfig::from_env(),
             itip_enabled: sched.enable,
             itip_auto_add: sched.auto_add_invitations,
             itip_inbound_max_ical_size: sched.max_itip_size as usize,

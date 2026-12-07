@@ -4,57 +4,40 @@
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
-use calcard::icalendar::{
-    ArchivedICalendarComponent, ArchivedICalendarParameterName, ArchivedICalendarProperty,
-    ICalendar, ICalendarComponentType,
+use calcard::{
+    common::{PartialDateTime, timezone::Tz},
+    icalendar::{ICalendarComponent, ICalendarComponentType, ICalendarProperty, ICalendarValue},
+    jscalendar::JSCalendarDateTime,
 };
 use common::{
-    ArchivedDavName, DEFAULT_LOGO_BASE64, GroupwareResources, Server,
-    auth::{AccessToken, AccountInfo, BuildAccessToken},
-    config::groupware::CalendarTemplateVariable,
+    ArchivedDavName, GroupwareResources, Server,
+    auth::{AccessToken, BuildAccessToken},
     ipc::{CalendarAlert, PushNotification},
-    network::{ServerInstance, stream::NullIo},
 };
 use groupware::{
     cache::GroupwareCache,
     calendar::{
-        ArchivedCalendarEvent, ArchivedCalendarEventContent, CalendarEvent, CalendarEventContent,
-        EVENT_DRAFT,
-        alarm::{AlarmId, AlarmTarget, TriggeredAlarm},
+        AlarmDelta, ArchivedCalendarEvent, ArchivedCalendarEventContent, CalendarEvent,
+        CalendarEventContent, EVENT_DRAFT,
+        alarm::{AlarmId, AlarmTarget, ExpandAlarm, TriggeredAlarm},
         alerts::{DefaultAlerts, DefaultAlertsResolver},
-        attendee_view::AttendeeView,
         expand::RecurrenceKey,
-        identity::ParticipantIdentityAddresses,
         index::ICalendarObjectUid,
-        privacy::{EventPrivacy, EventViewer},
-        rights::EventAcl,
+        privacy::EventPrivacy,
         schedule::{EventAlarmScheduler, EventAlarmUsers},
     },
-    scheduling::{
-        ItipTime, ItipTimeKind, ItipValue,
-        format::{DateStyle, TextFormatter, hyperlink},
-    },
-    strip_mailto_scheme,
 };
-use mail_builder::{
-    MessageBuilder,
-    headers::{HeaderType, content_type::ContentType},
-    mime::{BodyPart, MimePart},
-};
-use mail_parser::decoders::html::html_to_text;
 use registry::{
     schema::{
         enums::Permission,
         structs::{TaskCalendarAlarmEmail, TaskCalendarAlarmNotification, TaskStatus},
     },
-    types::EnumImpl,
+    types::datetime::UTCDateTime,
 };
-use smtp::{
-    core::{Session, SessionData},
-    inbound::data::MessageOrigin,
-};
-use smtp_proto::{MailFrom, RcptTo};
-use std::{sync::Arc, time::Duration};
+use reqwest::{Method, header::CONTENT_TYPE};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
 use store::{
     ValueKey,
     write::{Archive, ArchiveBytes, now, serialize::rkyv_deserialize},
@@ -65,9 +48,32 @@ use types::{
     collection::{Collection, SyncCollection},
     field::CalendarEventField,
 };
-use utils::{sanitize_email, template::Variables};
+use utils::text::hex_encode;
 
-use crate::task_manager::{outcome::Outcome, tasks::SmtpRejection};
+// The legacy renderer contains an enterprise-only template selection.
+#[cfg(feature = "enterprise")]
+use {
+    calcard::icalendar::{
+        ArchivedICalendarComponent, ArchivedICalendarParameterName, ArchivedICalendarProperty,
+        ICalendar,
+    },
+    common::{auth::AccountInfo, config::groupware::CalendarTemplateVariable},
+    groupware::{
+        calendar::{
+            attendee_view::AttendeeView, identity::ParticipantIdentityAddresses,
+            privacy::EventViewer, rights::EventAcl,
+        },
+        scheduling::{
+            ItipTime, ItipTimeKind, ItipValue,
+            format::{DateStyle, TextFormatter, hyperlink},
+        },
+        strip_mailto_scheme,
+    },
+    registry::types::EnumImpl,
+    utils::{sanitize_email, template::Variables},
+};
+
+use crate::task_manager::outcome::Outcome;
 
 const ALARM_GRACE: i64 = 86400;
 const ALARM_EXPIRED: &str = "Alarm expired before it could be delivered";
@@ -81,7 +87,6 @@ pub(crate) trait SendAlarmTask: Sync + Send {
     fn send_email_alarm(
         &self,
         task: &TaskCalendarAlarmEmail,
-        server_instance: Arc<ServerInstance>,
     ) -> impl Future<Output = Outcome> + Send;
 }
 
@@ -102,12 +107,8 @@ impl SendAlarmTask for Server {
         }
     }
 
-    async fn send_email_alarm(
-        &self,
-        task: &TaskCalendarAlarmEmail,
-        server_instance: Arc<ServerInstance>,
-    ) -> Outcome {
-        match send_email_alarm(self, task, server_instance).await {
+    async fn send_email_alarm(&self, task: &TaskCalendarAlarmEmail) -> Outcome {
+        match send_email_alarm(self, task).await {
             Ok(outcome) => outcome,
             Err(err) => {
                 let result = Outcome::error(&err);
@@ -115,7 +116,7 @@ impl SendAlarmTask for Server {
                     err.account_id(task.account_id.document_id())
                         .document_id(task.document_id.document_id())
                         .caused_by(trc::location!())
-                        .details("Failed to process e-mail alarm")
+                        .details("Failed to process reminder event")
                 );
                 result
             }
@@ -123,11 +124,7 @@ impl SendAlarmTask for Server {
     }
 }
 
-async fn send_email_alarm(
-    server: &Server,
-    task: &TaskCalendarAlarmEmail,
-    server_instance: Arc<ServerInstance>,
-) -> trc::Result<Outcome> {
+async fn send_email_alarm(server: &Server, task: &TaskCalendarAlarmEmail) -> trc::Result<Outcome> {
     let account_id = task.account_id.document_id();
     let document_id = task.document_id.document_id();
     let target_id = task
@@ -153,19 +150,6 @@ async fn send_email_alarm(
     if fired.is_expired() {
         return alarm.skip(server, event, fired, ALARM_EXPIRED).await;
     }
-    let account_info = server
-        .account_info(target_id)
-        .await
-        .caused_by(trc::location!())?;
-    if account_info.name().is_empty() {
-        trc::event!(
-            Calendar(trc::CalendarEvent::AlarmFailed),
-            Reason = "Account does not have any email addresses",
-            AccountId = account_id,
-            DocumentId = document_id,
-        );
-        return alarm.build_next(server, event, fired).await;
-    }
     let recurrence_key = task
         .recurrence_id
         .and_then(RecurrenceKey::from_recurrence_id)
@@ -177,190 +161,216 @@ async fn send_email_alarm(
     else {
         return alarm.build_next(server, event, fired).await;
     };
-    if triggered
-        .acknowledged()
-        .is_some_and(|acknowledged| acknowledged >= fired.alarm_time)
-    {
+    // A one-off alert can be dismissed before its due time. A series keeps the
+    // native cutoff so an acknowledgement does not silence later occurrences.
+    if triggered.acknowledged().is_some_and(|acknowledged| {
+        task.recurrence_id.is_none() || acknowledged >= fired.alarm_time
+    }) {
         return alarm
             .skip(server, event, fired, "Alarm was acknowledged")
             .await;
     }
-    let event_account_info = if target_id == account_id {
-        None
-    } else {
-        Some(
-            server
-                .account_info(account_id)
-                .await
-                .caused_by(trc::location!())?,
-        )
-    };
-    let attendees = alarm.attendee_list(server, &account_info, event).await?;
-
-    // Build message body
-    let account_main_email = account_info.name();
-    let account_main_domain = account_main_email.rsplit('@').next().unwrap_or("localhost");
-    let logo_cid = format!("logo.{}@{account_main_domain}", now());
-    let Some(tpl) = build_template(
-        server,
-        &account_info,
-        event_account_info.as_ref().unwrap_or(&account_info),
-        task,
-        meta,
-        event,
-        triggered.component(),
-        &attendees,
-        &logo_cid,
-    )
-    .await?
-    else {
+    let Some(reminder) = &server.core.groupware.reminder else {
+        trc::event!(
+            Calendar(trc::CalendarEvent::AlarmFailed),
+            Reason = "Reminder URL or signing secret is not configured",
+            AccountId = account_id,
+            DocumentId = document_id,
+        );
         return alarm.build_next(server, event, fired).await;
     };
-    let txt_body = html_to_text(&tpl.body);
 
-    // Obtain logo image
-    let logo = match server.logo_resource(account_main_domain).await {
-        Ok(logo) => logo,
-        Err(err) => {
-            trc::error!(
-                err.caused_by(trc::location!())
-                    .details("Failed to fetch logo image")
-            );
-            None
-        }
-    };
-    let logo = if let Some(logo) = &logo {
-        MimePart::new(
-            ContentType::new(logo.content_type.as_ref()),
-            BodyPart::Binary(logo.contents[..].into()),
-        )
-    } else {
-        MimePart::new(
-            ContentType::new("image/png"),
-            BodyPart::Binary(DEFAULT_LOGO_BASE64.as_bytes().into()),
-        )
-        .transfer_encoding("base64")
-    }
-    .inline()
-    .cid(&logo_cid);
-
-    // Build message
-    let mail_from = if let Some(from_email) = &server.core.groupware.alarms_from_email {
-        from_email.to_string()
-    } else {
-        format!("calendar-notification@{account_main_domain}")
-    };
-    let message = MessageBuilder::new()
-        .from((
-            server.core.groupware.alarms_from_name.as_str(),
-            mail_from.as_str(),
-        ))
-        .header("To", HeaderType::Text(tpl.to.as_str().into()))
-        .header("Auto-Submitted", HeaderType::Text("auto-generated".into()))
-        .header("Reply-To", HeaderType::Text(account_main_email.into()))
-        .message_id(server.core.network.message_id())
-        .subject(tpl.subject)
-        .body(MimePart::new(
-            ContentType::new("multipart/related"),
-            BodyPart::Multipart(vec![
-                MimePart::new(
-                    ContentType::new("multipart/alternative"),
-                    BodyPart::Multipart(vec![
-                        MimePart::new(
-                            ContentType::new("text/plain"),
-                            BodyPart::Text(txt_body.into()),
-                        ),
-                        MimePart::new(
-                            ContentType::new("text/html"),
-                            BodyPart::Text(tpl.body.into()),
-                        ),
-                    ]),
-                ),
-                logo,
-            ]),
-        ))
-        .write_to_vec()
-        .unwrap_or_default();
-
-    // Send message
-    let server_ = server.clone();
-    let mail_from = account_main_email.to_string();
-    let to = tpl.to;
-    let result = tokio::spawn(async move {
-        let mut session = Session::<NullIo>::local(
-            server_,
-            server_instance,
-            SessionData::local(account_info, None, vec![], vec![], 0),
-        );
-
-        // MAIL FROM
-        let _ = session
-            .handle_mail_from(MailFrom {
-                address: mail_from.into(),
-                ..Default::default()
-            })
+    let account = server
+        .account(target_id)
+        .await
+        .caused_by(trc::location!())?;
+    // The primary address stores the account name and domain ID before aliases.
+    let Some(primary) = account.addresses.first() else {
+        return alarm
+            .skip(server, event, fired, "Account has no primary domain")
             .await;
-        if let Some(error) = session.has_failed() {
-            return Err(SmtpRejection::new("MAIL-FROM", &error));
-        }
-
-        // RCPT TO
-        session.params.rcpt_errors_wait = Duration::from_secs(0);
-        let _ = session
-            .handle_rcpt_to(RcptTo {
-                address: to.into(),
-                ..Default::default()
-            })
+    };
+    let Some(domain) = server
+        .domain_by_id(primary.domain_id)
+        .await
+        .caused_by(trc::location!())?
+    else {
+        return alarm
+            .skip(server, event, fired, "Account has no primary domain")
             .await;
-        if let Some(error) = session.has_failed() {
-            return Err(SmtpRejection::new("RCPT-TO", &error));
-        }
+    };
+    let tenant = domain.names[0].as_ref();
 
-        // DATA
-        session.data.message = message;
-        let response = session.queue_message(MessageOrigin::Internal).await;
-        if let smtp::core::State::Accepted(queue_id) = session.state {
-            Ok(queue_id)
-        } else {
-            Err(SmtpRejection::new(
-                "DATA",
-                std::str::from_utf8(&response).unwrap_or_default(),
-            ))
-        }
-    })
-    .await;
-
-    match result {
-        Ok(Ok(queue_id)) => {
-            trc::event!(
-                Calendar(trc::CalendarEvent::AlarmSent),
-                AccountId = account_id,
-                DocumentId = document_id,
-                QueueId = queue_id,
-            );
-        }
-        Ok(Err(rejection)) => {
-            trc::event!(
-                Calendar(trc::CalendarEvent::AlarmFailed),
-                AccountId = account_id,
-                DocumentId = document_id,
-                Reason = rejection.reason.clone(),
-            );
-            if rejection.is_temporary {
-                return Ok(Outcome::transient(rejection.reason));
+    let Some(component) = event.data.event.components.get(task.event_id as usize) else {
+        return alarm
+            .skip(server, event, fired, "Calendar event component not found")
+            .await;
+    };
+    let Some(uid) = event.data.event.object_uid() else {
+        return alarm
+            .skip(server, event, fired, "Calendar event UID not found")
+            .await;
+    };
+    let title = component
+        .property(&ICalendarProperty::Summary)
+        .and_then(|entry| entry.values.first())
+        .and_then(|value| value.as_text())
+        .unwrap_or("");
+    let Some(start_tz) = Tz::from_id(task.event_start_tz as u16) else {
+        return alarm
+            .skip(server, event, fired, "Invalid alarm start time zone")
+            .await;
+    };
+    let start = task.event_start.timestamp();
+    let start = JSCalendarDateTime::new(start + i64::from(start_tz.offset_at_unix(start)), true)
+        .to_rfc3339();
+    let time_zone = event
+        .data
+        .component_tz(task.event_id as u32)
+        .and_then(|tz| {
+            if tz.is_utc() {
+                Some("UTC".into())
+            } else {
+                tz.name()
             }
+        });
+    let recurrence_id = task
+        .recurrence_id
+        .map(|id| JSCalendarDateTime::new(id, true).to_rfc3339());
+    let alert_id = match triggered.alert_id() {
+        Some(id) => id.to_string(),
+        None => format!(
+            "k{}",
+            alarm.alarm_position(event, task.alarm_id, task.event_id) + 1
+        ),
+    };
+
+    let (delta, offset) = match triggered {
+        TriggeredAlarm::Default { alert, .. } if alert.is_email() => {
+            (alert.delta(), Some(alert.offset.to_string()))
         }
-        Err(_) => {
-            trc::event!(
-                Server(trc::ServerEvent::ThreadError),
-                Details = "Join Error",
-                AccountId = account_id,
-                DocumentId = document_id,
-                CausedBy = trc::location!(),
-            );
-            return Ok(Outcome::transient("Thread join error"));
+        TriggeredAlarm::Component(component) => {
+            let component =
+                rkyv_deserialize::<_, ICalendarComponent>(component).caused_by(trc::location!())?;
+            let Some(native) = component
+                .expand_alarm(0, 0)
+                .filter(|alarm| alarm.is_email())
+            else {
+                return alarm
+                    .skip(server, event, fired, "Email alarm trigger not found")
+                    .await;
+            };
+            let offset = component
+                .property(&ICalendarProperty::Trigger)
+                .and_then(|entry| match entry.values.first() {
+                    Some(ICalendarValue::Duration(duration)) => Some(duration.to_string()),
+                    _ => None,
+                });
+            (native.delta, offset)
         }
+        TriggeredAlarm::Default { .. } => {
+            return alarm
+                .skip(server, event, fired, "Email alarm trigger not found")
+                .await;
+        }
+    };
+
+    let scheduled_at = if let TaskStatus::Pending(status) = &task.status {
+        status.due
+    } else {
+        // Retry status replaces the original due time with the next attempt time.
+        let scheduled = match &delta {
+            AlarmDelta::Start(offset) | AlarmDelta::End(offset) => {
+                let (time, tz) = if matches!(delta, AlarmDelta::Start(_)) {
+                    (task.event_start, Some(start_tz))
+                } else {
+                    (task.event_end, Tz::from_id(task.event_end_tz as u16))
+                };
+                tz.zip(
+                    PartialDateTime::from_utc_timestamp(time.timestamp())
+                        .to_date_time_with_tz(Tz::UTC),
+                )
+                .and_then(|(tz, at)| offset.apply(&at.with_timezone(tz)))
+            }
+            AlarmDelta::FixedUtc(time) => Some(*time),
+            AlarmDelta::FixedFloating(_) => delta.fixed_timestamp(
+                alarm
+                    .resolver
+                    .time_zone(
+                        server,
+                        account_id,
+                        target_id,
+                        alarm.calendar_ids.iter().copied(),
+                    )
+                    .await?,
+            ),
+        };
+        let Some(scheduled) = scheduled else {
+            return alarm
+                .skip(server, event, fired, "Alarm trigger cannot be resolved")
+                .await;
+        };
+        UTCDateTime::from_timestamp(scheduled)
+    };
+    let scheduled_at = scheduled_at.to_string();
+    let trigger = if let Some(offset) = offset {
+        json!({
+            "@type": "OffsetTrigger",
+            "offset": offset,
+            "relativeTo": if matches!(delta, AlarmDelta::End(_)) { "end" } else { "start" },
+        })
+    } else {
+        json!({"@type": "AbsoluteTrigger", "when": scheduled_at})
+    };
+    let account_id_jmap = task
+        .target_account_id
+        .unwrap_or(task.account_id)
+        .to_string();
+    let event_id = task.document_id.to_string();
+    let reminder_id = hex_encode(&Sha256::digest(format!(
+        "{tenant}|{account_id_jmap}|{event_id}|{}|{alert_id}|{scheduled_at}",
+        recurrence_id.as_deref().unwrap_or("")
+    )));
+    let body = json!({
+        "schema": "epchronos.calendar.reminder/1",
+        "id": reminder_id,
+        "tenant": tenant,
+        "recipient": {"accountId": account_id_jmap, "subject": primary.local_part.as_str()},
+        "calendarEvent": {"id": event_id, "uid": uid, "title": title},
+        "occurrence": {"recurrenceId": recurrence_id, "start": start, "timeZone": time_zone},
+        "alert": {"id": alert_id, "trigger": trigger},
+        "scheduledAt": scheduled_at,
+        "firedAt": UTCDateTime::now(),
+    })
+    .to_string();
+
+    let result = match reminder.client.request(Method::POST, &reminder.url) {
+        Ok(request) => match request
+            .header(CONTENT_TYPE, "application/json")
+            .header("X-EPChronos-Signature", reminder.signature(body.as_bytes()))
+            .body(body)
+            .send()
+            .await
+        {
+            Ok(response) if response.status().is_success() => Ok(()),
+            Ok(response) => Err(format!(
+                "Reminder endpoint returned HTTP {}",
+                response.status().as_u16()
+            )),
+            Err(error) if error.is_timeout() => Err("Reminder delivery timed out".to_string()),
+            Err(_) => Err("Reminder HTTP request failed".to_string()),
+        },
+        Err(error) => Err(error.to_string()),
+    };
+    if let Err(reason) = result {
+        return Ok(Outcome::transient(reason));
     }
+
+    trc::event!(
+        Calendar(trc::CalendarEvent::AlarmSent),
+        AccountId = account_id,
+        DocumentId = document_id,
+    );
 
     alarm.build_next(server, event, fired).await
 }
@@ -413,7 +423,10 @@ async fn send_display_alarm(
 
     let alert_id = match triggered.alert_id() {
         Some(alert_id) => alert_id.to_string(),
-        None => format!("k{}", alarm.alarm_position(event, task) + 1),
+        None => format!(
+            "k{}",
+            alarm.alarm_position(event, task.alarm_id, task.event_id) + 1
+        ),
     };
     server
         .broadcast_push_notification(PushNotification::CalendarAlert(CalendarAlert {
@@ -600,13 +613,14 @@ impl<'x> AlarmContext<'x> {
     fn alarm_position(
         &self,
         event: &ArchivedCalendarEventContent,
-        task: &TaskCalendarAlarmNotification,
+        alarm_id: u64,
+        event_id: u64,
     ) -> usize {
-        match AlarmId::from_task_id(task.alarm_id) {
+        match AlarmId::from_task_id(alarm_id) {
             Some(AlarmId::Stored(alarm_id)) => {
                 let components = &event.data.event.components;
                 components
-                    .get(task.event_id as usize)
+                    .get(event_id as usize)
                     .into_iter()
                     .flat_map(|component| component.component_ids.iter())
                     .map(|id| id.to_native())
@@ -623,6 +637,7 @@ impl<'x> AlarmContext<'x> {
         }
     }
 
+    #[cfg(feature = "enterprise")]
     async fn attendee_list(
         &self,
         server: &Server,
@@ -743,12 +758,14 @@ impl FiredAlarm {
     }
 }
 
+#[cfg(feature = "enterprise")]
 struct Details {
     to: String,
     subject: String,
     body: String,
 }
 
+#[cfg(feature = "enterprise")]
 #[allow(clippy::too_many_arguments)]
 async fn build_template(
     server: &Server,
@@ -893,8 +910,6 @@ async fn build_template(
         .unwrap_or(&server.core.groupware.alarms_template);
     // SPDX-SnippetEnd
 
-    #[cfg(not(feature = "enterprise"))]
-    let template = &server.core.groupware.alarms_template;
     let formatter = TextFormatter::new(account_info.locale().as_str())?;
     let locale = formatter.locale;
 
