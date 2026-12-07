@@ -1,6 +1,6 @@
 # EPChronos Calendar Contract v0.1
 
-Status: **DRAFT — decisions recorded, freeze pending approval** (2026-12-07). Owner: EPChronos CE lead. Clients must not build against it until it is marked FROZEN.
+Status: **FROZEN for CE-owned provisions (v0.1, 2026-12-07); provisional items marked PROVISIONAL.** Owner: EPChronos CE lead. Frozen provisions may be built against; PROVISIONAL ones may change. Verification markers: **[native, verified]** / **[CE-change, verified]** (covered by a black-box test, named by id), **[native, unverified]** / **[CE-change, unverified]** (no black-box test; code-read), **[native]** / **[CE-change]** (upstream behaviour / behaviour CE adds).
 
 EPChronos CE is a vendor-independent, open-source (AGPL) calendar service. A separate proprietary product (EE) exists that builds on CE through the public interfaces in this document only; its internals are not described here. Integration with any particular identity provider or platform is defined outside this document.
 
@@ -8,10 +8,11 @@ Decisions and open items (2026-12-07):
 - CE and any integrating product are separately built and deployed services. Sharing an identity model does not mean sharing executables, secrets or tokens, or unrestricted access across resources. CE never links proprietary code, and no integrating product accesses CE's database.
 - Prohibited mechanisms: privileged impersonation credentials, and disabling DPoP, downgrading DPoP-bound tokens to Bearer, or sharing DPoP keys.
 - Tenant model (section 3): **IMPLEMENTED.**
-- Calendar scope (section 2): **PROPOSED.**
-- DPoP (section 2): **IMPLEMENTED (F7), acceptance pending.**
-
-Sections 2 and 3 (authentication, DPoP, tenant) and every client-to-CE interaction are NOT frozen. The [verify] clauses stay unconfirmed until the M1 run.
+- Calendar scope (section 2): **PROVISIONAL** (PROPOSED; cross-project).
+- DPoP (section 2): **IMPLEMENTED and accepted** (black-box d1-d8).
+- Revision and concurrency (section 9): **IMPLEMENTED** (commit-time `ifInState`; opt-in `epchronos:allOrNothing`).
+- **PROVISIONAL** (cross-project, may change): the calendar scope (section 2), integration with EE/EPClaw, and the provider prerequisites owned outside CE.
+- Black-box test ids (`tests/blackbox`): auth 1-6, surface 7-9, calendar 10-11, batch 12-14e, reminders 15-20d, DPoP d1-d8, replace r1-r9, scheduling s1-s6, tenant security t1-t8 (t5 and t8 are skipped by the harness).
 
 ## 1. Transport and protocols
 
@@ -24,9 +25,9 @@ Sections 2 and 3 (authentication, DPoP, tenant) and every client-to-CE interacti
 ## 2. Identity
 
 - Authentication: `Authorization: Bearer <access token>`, or `Authorization: DPoP <access token>` for DPoP-bound tokens (below), issued by the configured OIDC provider. The validation mode is operator configuration: local JWT validation (the EPChronos deployment profile, below), or token introspection or UserInfo, under which opaque tokens are accepted if the provider vouches for them.
-- CE verifies the token locally against the provider's JWKS: asymmetric signature (RS*/PS*/ES*/EdDSA; HS* rejected), `iss` equal to the single configured issuer, `exp` (60 s leeway), and `aud` containing one of the operator-configured accepted audiences (`acceptedAudiences`). **[native, configured]** `nbf` enforcement: **[verify]**.
+- CE verifies the token locally against the provider's JWKS: asymmetric signature (RS*/PS*/ES*/EdDSA; HS* rejected), `iss` equal to the single configured issuer, `exp` (60 s leeway), and `aud` containing one of the operator-configured accepted audiences (`acceptedAudiences`). **[native, configured]** `nbf` enforcement: **[native, unverified]** (no black-box test sends a not-yet-valid token; test_02 covers wrong audience, tampered `exp`/signature, missing and unknown tenant).
 - Accepted tokens: access tokens of the configured issuer whose `aud` contains an accepted audience. A token whose `aud` lacks it is rejected with HTTP 401. `azp`/`client_id` is not used for authorization.
-- DPoP (RFC 9449): CE is a DPoP resource server for external access tokens. **[CE-change]**
+- DPoP (RFC 9449): CE is a DPoP resource server for external access tokens. **[CE-change]** IMPLEMENTED and accepted (black-box d1-d8: valid proof, bound token as Bearer, replay, wrong `htu`, wrong `ath`, other key, unbound token with the DPoP scheme, JMAP POST under DPoP). Not covered black-box: the 120 s/10 s `iat` window, the restart rule, the per-key cap, WebSocket/EventSource proofs; those are code-level (unit tests).
   - A token carrying `cnf.jkt`, from the JWT claims or the introspection response, is DPoP-bound. It is accepted only as `Authorization: DPoP <token>` together with exactly one `DPoP` proof header. A bound token sent as `Bearer` is rejected with 401, and so is an unbound token sent with the `DPoP` scheme.
   - Proof checks: `typ` is `dpop+jwt`; asymmetric `alg` only (ES256, ES384, RS256, PS256, EdDSA); the embedded `jwk` holds a public key only and verifies the signature; `htm` equals the request method; `htu` equals CE's configured public HTTPS URL plus the request path, without query or fragment; `ath` is the base64url SHA-256 of the access token; the RFC 7638 JWK thumbprint equals `cnf.jkt`.
   - Time and replay: `iat` must fall within 120 s in the past and 10 s in the future. Each (`jkt`, `jti`) pair is accepted once. Proofs whose `iat` is earlier than CE's start time plus 10 s are rejected, so no proof made before a restart is accepted after it; clients should create proofs only for immediate use. CE issues no `DPoP-Nonce`.
@@ -36,8 +37,8 @@ Sections 2 and 3 (authentication, DPoP, tenant) and every client-to-CE interacti
   - Opaque tokens can be DPoP-bound only under JWT or introspection validation. Under UserInfo-only validation, CE cannot see `cnf`: it rejects the `DPoP` scheme, and it relies on the provider rejecting a bound token presented as Bearer at its UserInfo endpoint (RFC 9449 §7.1).
   - Browser clients: `DPoP` is an allowed CORS request header.
   - A token whose `aud` contains both CE's and another resource's audience is not a valid EPChronos token. CE relies on the verified issuer configuration never issuing one and adds no rule of its own.
-- Scopes: **PROPOSED, not frozen.** CE keeps `unscopedTokens = Reject`, and blanket grants (`Interoperable`) are not accepted. Calendar API access requires an operator-configured calendar scope. The OAuth client is assigned it as an OPTIONAL scope, never a default scope, and the caller requests it explicitly. Scope only gates the calendar APIs; per-calendar authorization is always CE's ACL (section 4). A valid tenant binding grants no calendar permission.
-- Provider prerequisites (owned outside CE): a registered OAuth client and audience for the resource server, the calendar scope available as an optional scope on calling clients, and a tenant claim (section 3) present in tokens that reach CE.
+- Scopes: **PROVISIONAL (PROPOSED).** CE keeps `unscopedTokens = Reject`, and blanket grants (`Interoperable`) are not accepted. Calendar API access requires an operator-configured calendar scope. The OAuth client is assigned it as an OPTIONAL scope, never a default scope, and the caller requests it explicitly. Scope only gates the calendar APIs; per-calendar authorization is always CE's ACL (section 4). A valid tenant binding grants no calendar permission.
+- Provider prerequisites **PROVISIONAL** (owned outside CE): a registered OAuth client and audience for the resource server, the calendar scope available as an optional scope on calling clients, and a tenant claim (section 3) present in tokens that reach CE.
 - Account mapping: one CE deployment trusts exactly one issuer. With `claimTenant` set (section 3), the local account for a token is `<claimUsername value>@<bound domain>`, where `claimUsername` names a stable claim such as the standard `sub` claim. Email and display-name claims are never used for mapping, so changing a user's email or username does not change their CE account. **[CE-change]**
 - Accounts are provisioned just-in-time on first valid token. The account's display name comes from the `name` claim.
 - Service identities: a normal CE account in the tenant, authenticated with a CE API key (`Bearer API_...`) whose permissions are restricted to calendar permissions. Global administrator credentials are never used for user operations. **[native]**
@@ -74,15 +75,16 @@ Other rights combinations are not part of v0.1. Free/busy-only visibility uses `
 
 - Calendar: JMAP `Calendar/get|set|changes|query` and CalDAV MKCALENDAR/PROPFIND/PROPPATCH/DELETE. **[native]**
 - CalendarEvent: JSCalendar objects through `CalendarEvent/get|set|changes|query|queryChanges|copy|parse`, or iCalendar through CalDAV PUT/GET/DELETE. **[native]**
-- Supported time semantics **[native, verify]**: `timeZone` (IANA), floating time, all-day events (`showWithoutTime: true`, date-only start), events crossing midnight, DST transitions (local wall-clock time is preserved across transitions).
+- Supported time semantics: `timeZone` (IANA) and DST transitions (local wall-clock time is preserved across the 2027-03-28 transition) **[native, verified]** (calendar 10). Floating time, all-day events (`showWithoutTime: true`, date-only start) and events crossing midnight: **[native, unverified]** (no black-box test).
 
 ## 6. Recurrence and occurrences
 
-- `recurrenceRules` (RRULE) with `frequency: "weekly"`, `interval: 1|2` (odd/even weeks), `byDay`, `until` (semester end, local date-time in the event's time zone) or `count`. **[native, verify]**
+- `recurrenceRule` (RRULE, singular object; section 5a) with `frequency: "weekly"`, `interval: 1|2` (odd/even weeks), `byDay`, `until` (semester end, local date-time in the event's time zone) or `count`. `interval` 1 and 2 with `until` **[native, verified]** (calendar 10); `count` **[native, verified]** (calendar 11, replace r1-r9); `byDay` **[native, unverified]**. 
 - Occurrence identity: the `recurrenceId` (LocalDateTime of the original start, in the event's `timeZone`).
 - Modify a single occurrence: `CalendarEvent/set update` with patch `recurrenceOverrides/<recurrenceId>/<property>`. **[native]**
 - Cancel a single occurrence: patch `recurrenceOverrides/<recurrenceId>` to `{"excluded": true}`. **[native]**
-- Expansion for reads: `CalendarEvent/query` with `filter: {inCalendars?, after, before}` and `expandRecurrences: true`. The result contains one id per occurrence; `CalendarEvent/get` on those ids returns the occurrence with its `recurrenceId`. **[native, verify]** Limits (configured server values, reported in errors, not guaranteed constants): the query window must not exceed `maxExpandedQueryDuration`, and at most `maxRecurrenceExpansions` instances are expanded per event. Exceeding the window fails the call; the client must split long windows.
+- Expansion for reads: `CalendarEvent/query` with `filter: {inCalendars?, after, before}` and `expandRecurrences: true`. The result contains one id per occurrence; `CalendarEvent/get` on those ids returns the occurrence with its `recurrenceId`. **[native, verified]** (calendar 10, 11; batch 13). Limits (configured server values, reported in errors, not guaranteed constants): the query window must not exceed `maxExpandedQueryDuration`, and at most `maxRecurrenceExpansions` instances are expanded per event. Exceeding the window fails the call; the client must split long windows. The limits themselves are **[native, unverified]**.
+- Per-series index limit **[native]**: when an event is stored, at most `maxRecurrenceExpansions` occurrences per series (operator configuration, default 3000) are indexed (`groupware/src/calendar/dates.rs:43`, `expand_dates`). Later occurrences of the series are absent from expanded queries and availability, and no error is returned. This differs from the query-level limit, which fails with `cannotCalculateOccurrences` (`jmap/src/calendar_event/query.rs` ~552). A client that needs strict conflict evaluation must count the series' occurrences from its `recurrenceRule` up to the end of the evaluated window, and treat a series exceeding the configured limit as ineligible for strict protection (§9a).
 
 ## 7. Availability and conflict detection
 
@@ -90,43 +92,62 @@ Other rights combinations are not part of v0.1. Free/busy-only visibility uses `
 - CE has **no** write-time conflict detection and does not reject overlapping events. Conflict detection and conflict policies (for example Replace, Coexist, Move and Skip) are owned by the integrating client/policy layer:
   1. Query occurrences in the window (section 6) or availability.
   2. Apply the policy.
-  3. Write with `ifInState` (section 9) so that any concurrent change since step 1 fails the write; on `stateMismatch`, nothing from that request is committed (§9). The client must never re-send blindly with a refreshed state. It re-reads, has the policy layer revalidate, and continues only if the operations are unchanged; otherwise it stops or obtains new approval.
+  3. Write with `ifInState` (section 9; for a multi-object unit also `epchronos:allOrNothing`) so that any concurrent change since step 1 fails the write; on `stateMismatch`, nothing from that request is committed (§9). The client must never re-send blindly with a refreshed state. It re-reads, has the policy layer revalidate, and continues only if the operations are unchanged; otherwise it stops or obtains new approval.
 - Event priority never authorizes overwriting. Replace requires the policy to be explicitly selected for the operation.
 
 ## 8. Batch operations
 
 - Batch = one JMAP request with `CalendarEvent/set` carrying multiple `create`, `update` and `destroy` entries. **[native]**
 - Maximum objects per `/set`: the server's `maxObjectsInSet` from the JMAP session `core` capability. The client must read it and chunk.
-- Semantics are **per-object, not atomic**: each entry either succeeds or appears in `notCreated` / `notUpdated` / `notDestroyed` with a `SetError`. The client must report partial failure explicitly.
-- Batch cancellation of a series: `destroy` the master event, or set `recurrenceRules` `until` earlier (keeps past occurrences). Cancellation of specific occurrences: section 6.
+- Semantics are **per-object, not atomic by default** (an opt-in atomic unit exists for one `CalendarEvent/set`: section 9): each entry either succeeds or appears in `notCreated` / `notUpdated` / `notDestroyed` with a `SetError`. The client must report partial failure explicitly.
+- Batch cancellation of a series: `destroy` the master event, or set the `recurrenceRule` object's `until` earlier (keeps past occurrences). Cancellation of specific occurrences: section 6.
 
 ## 9. Revision and concurrency
 
-Verified by code reading on 2026-12-07. Black-box confirmation is pending (M1 tests 14).
+IMPLEMENTED and accepted (commit-time `ifInState`, branch a1; opt-in `epchronos:allOrNothing`, AN1/AN1b/AN1c).
 
-- `ifInState` on `CalendarEvent/set` is the **account-wide CalendarEvent state** of the target account.
-  - It is compared once, at the start of the request, against the cached collection state (`jmap/src/calendar_event/set.rs:260-261`, `jmap/src/changes/state.rs:46-53`). A mismatch fails the whole call with `stateMismatch`.
-  - **No lock is held between that comparison and the commit.** It is therefore a pre-check, not a commit-time condition.
-  - It says nothing about other accounts or other object types. CE gives no cross-account or cross-type atomicity.
-- Per-object protection at commit:
-  - Updates and destroys assert the stored object's current value (`common/src/storage/index/presence.rs:78`). Two concurrent writes to the same event cannot both commit.
-  - Creates are serialised per `uid` by create locks (`jmap/src/calendar_event/set.rs:202-227`).
-- **W-1, known gap (unresolved, not claimed solved; affects policies such as Skip, Move and Replace):** suppose another writer creates or moves a *different* event into the same time window after the `ifInState` pre-check and before the commit. The write still succeeds, and the overlap is not detected by CE. Conflict revalidation is therefore exact only up to that commit window. A policy that needs a strict "no overlapping event exists at commit" guarantee cannot rely on CE's existing guarantees alone. This is open for the user.
-- Commit shape (verified by code reading on 2026-12-07; source: `orchestration/ce/w1-feasibility.md`):
-  - JMAP `CalendarEvent/set` builds one batch for the whole request (`jmap/src/calendar_event/set.rs:304`).
-  - Objects that fail validation are skipped and reported in `notCreated`/`notUpdated`/`notDestroyed`. The rest still commit.
-  - Past the store's commit-point limit, the batch is written as several sequential transactions (`store/src/dispatch/store.rs:327-340`). Earlier ones stay committed if a later one fails.
-  - A `/set` is therefore **not all-or-nothing**.
-- **W-1 status: unresolved acceptance blocker** for the strict-policy guarantees (Skip, Move, Replace). The user requires strict write-time prevention; detect-and-report is not accepted.
-  - The candidate fix is a commit-time check of the account's Calendar change counter against the `ifInState` value (option a1 in `w1-feasibility.md`). It is **not implemented** and needs a decision.
-  - Known limits of that candidate:
-    - RocksDB only.
-    - It refuses split batches.
-    - Calendar or metadata edits cause false `stateMismatch`.
-    - It gives no cross-account coverage. This is by design: the conflict scope is APPROVED as the destination account only, and everything else is advisory (see the Replace decision record kept with the project's decision records).
-    - It does not make a `/set` all-or-nothing.
+### Commit-time `ifInState`
 
-- CalDAV: per-object `ETag` with `If-Match` (412 on mismatch).
+- `ifInState` on `CalendarEvent/set` is the CalendarEvent state of the target account (the single formula of section 9a).
+  - At the start of the request CE samples the account's Calendar change counter, loads the calendar cache at that counter, and compares the supplied state against the wire state (`jmap/src/calendar_event/set.rs:253-318`). A mismatch fails the whole call with method-level `stateMismatch`.
+  - The same counter value is appended to the commit batch as an expected change id (`set.rs:1709-1715`, `batch.expect_change_id`). Inside the single RocksDB transaction the store re-reads the counter, and a difference returns `stateMismatch` (`store/src/backend/rocksdb/write.rs:213,251-270`). That check runs before the per-object assertions (`write.rs:~408`).
+  - So a write whose guarded state was overtaken by any Calendar-log change, from JMAP or CalDAV, to the same or a different event, commits nothing and returns `stateMismatch`. This closes W-1: a different event created or moved into the window between the pre-check and the commit makes the guarded write fail. **[CE-change, verified]** with the a1 build: batch 14 (parallel updates with one state: one wins, the rest `stateMismatch`), 14b (competing JMAP create, CalDAV PUT new, CalDAV PUT update, CalDAV DELETE of another event: `stateMismatch`, nothing committed), 14c (50 racing iterations: violations 0, partial 0), 14d (unguarded behaviour unchanged).
+- Scope and limits:
+  - Scope is one account. It says nothing about other accounts or object types. CE gives no cross-account or cross-type atomicity. The conflict scope is the destination account only; everything else is advisory (section 9a).
+  - RocksDB only: any other store returns `invalidArguments` (`set.rs:254-258`). **[CE-change, unverified]** black-box.
+  - Split batches are refused: a guarded request whose batch exceeds the store's per-commit limits returns `requestTooLarge` (`store/src/dispatch/store.rs:331-333`). **[CE-change, unverified]** black-box; the client must chunk.
+  - The guard is the Calendar change counter, while the wire state is the CalendarEvent state (section 9a). Calendar-container or metadata edits can therefore cause a `stateMismatch` that the CalendarEvent state alone would not predict. The client treats every `stateMismatch` as "re-read and revalidate".
+  - Default-calendar provisioning on a cold cache is account initialisation, not part of the guarded `/set`: it also runs on reads, it can occur inside a guarded `/set` only after all calendars were deleted (which changes the state, so the request gets `stateMismatch` anyway), and no event mutation of a rejected request commits.
+  - Without `epchronos:allOrNothing` a `/set` is not all-or-nothing (below).
+- Per-object protection at commit (also without `ifInState`):
+  - Updates and destroys assert the stored object's current value (`common/src/storage/index/presence.rs:78`). Two concurrent writes to the same event cannot both commit; the loser aborts the whole commit transaction and none of its creates persist (batch 14e, commit-stage abort: aborted-clean 5, partial 0 on build 29b519fc3). **[native, verified]**
+  - Without `allOrNothing`, a guarded request whose per-object assertion fails after the counter check passed reports its pending objects as `forbidden` ("Another process modified this calendar event, please try again.", `set.rs:1731-1738`). That a1 behaviour is unchanged by AN1c. **[CE-change, unverified]** black-box.
+  - Creates are serialised per `uid` by create locks (`set.rs:216-239`); parallel creates of one `uid` give exactly one event (batch 14).
+- Commit shape: `CalendarEvent/set` builds one batch for the whole request (`set.rs`, `apply_calendar_event_set`). Objects that fail validation are skipped and reported in `notCreated`/`notUpdated`/`notDestroyed`; the rest still commit, in one transaction unless the store splits it. Past the store's commit-point limit the batch is written as several sequential transactions (`store/src/dispatch/store.rs:336-340`) and earlier ones stay committed if a later one fails. Hence a plain `/set` is **not all-or-nothing**, and a guarded request is never split (it is refused instead).
+
+### Opt-in atomic unit: `epchronos:allOrNothing`
+
+A CE extension, narrowly scoped to `CalendarEvent/set` (not a general atomic-batch API).
+
+- Request: add `urn:epchronos:jmap:set-unit` to `using` and pass `"epchronos:allOrNothing": true` together with `ifInState`. The capability is advertised in the session only where the calendar scope applies (`jmap/src/api/session.rs:173,191,216`).
+- Rejected with method-level `invalidArguments`, nothing committed **[CE-change, verified]** (replace r6, r7):
+  - the argument without `ifInState`, or without the capability in `using` (`set.rs:206-212`);
+  - a non-boolean value (r6);
+  - the result-reference form `#epchronos:allOrNothing`, alone or together with the direct form, rejected before any mutation (`jmap-proto/src/object/calendar_event.rs:281-285`; r7). Result references to the argument are therefore unsupported; the value must be a literal.
+  - `false` is the same as absent (r8). Behaviour without the argument is unchanged (r8).
+- Guarantee when the unit is aborted: nothing commits, `created`/`updated`/`destroyed` are empty and `newState` equals `oldState`.
+  - Objects that failed validation keep their own `SetError` in `notCreated`/`notUpdated`/`notDestroyed`. Every other object is reported in the matching `not*` map with `SetError` type `epchronos:notApplied` and a description naming the abort (`set.rs:1675-1710`, `jmap-proto/src/error/set.rs:133`). **[CE-change, verified]** (replace r2, r3).
+  - No scheduling effect of an aborted unit: no iTIP is sent, no alarm task is scheduled, no push or state notification is emitted, because all of them are queued in the same commit batch, which is discarded. **[CE-change, verified]** for alarm and iTIP delivery (replace r9, with a positive control); push and state notifications: code-read.
+- Success: all objects take effect in one transaction and `newState` is the state read back afterwards (r1). A single occurrence is excluded exactly, leaving the series rule, other overrides and other series untouched (r4; the client must send the whole `recurrenceOverrides` object when none exists, section 5a).
+- Concurrent change: `stateMismatch` as above, nothing committed (r5).
+- Commit-time assertion failure inside the unit (after the counter check passed): the store does not identify the failed object, so every object is reported `epchronos:notApplied` with the description "aborted at commit"; `stateMismatch` is returned only when the counter check itself failed, so storage failures are never turned into retryable state conflicts (`set.rs:1720-1745`). **[CE-change, unverified]** black-box (not injectable; code-read, review ACCEPT).
+- Limits: same as commit-time `ifInState` (RocksDB only, one account, split batches refused with `requestTooLarge`). CE applies no participant or conflict policy; participant-related eligibility is the integrating policy layer's responsibility. Blobs are not rolled back (none are involved in JSCalendar event writes).
+
+### Conflict policy
+
+- CE gives no write-time overlap detection (section 7). A strict "no overlapping event at commit" guarantee is obtained by the integrating client with `ifInState` (and `allOrNothing` for multi-object units) under the ownership rule of section 9a: any write by anyone to the account's calendars between the read and the commit makes the guarded write fail.
+
+- CalDAV: per-object `ETag` with `If-Match` (412 on mismatch). **[native, unverified]**
 - `/set` results are per object (§8). Do not report HTTP 200 as success of every operation; read `created`/`updated`/`destroyed` and `notCreated`/`notUpdated`/`notDestroyed`.
 
 ## 5a. JSCalendar property forms CE implements (black-box verified 2026-12-07)
@@ -164,7 +185,7 @@ Verified by code reading on 2026-12-07. Black-box confirmation is pending (M1 te
   - `stateMismatch`;
   - `requestTooLarge`;
   - any other method-level error.
-  Which response properties CE guarantees beyond echoing the call id is still pending verification (closure F6).
+  Accepted limitation (closure F6): CE guarantees the standard JMAP response shape only, as verified by the black-box suite (`created`/`updated`/`destroyed`, the `not*` maps, `oldState`/`newState`, method errors; replace r1-r5, batch 14). It guarantees no further properties beyond echoing the call id, and clients must not depend on any.
 - **Ambiguous outcome:** everything else:
   - no response, or a timeout;
   - a proxy or gateway error, or a body that is not from CE;
@@ -178,7 +199,7 @@ Verified by code reading on 2026-12-07. Black-box confirmation is pending (M1 te
 ## 10. Idempotency
 
 - The idempotency key is the event **`uid`**. The client MUST generate a deterministic `uid` per logical event (e.g. from import batch id + source row) and MUST NOT let CE generate it.
-- CE rejects a second event with the same `uid` in the same calendar: JMAP returns it in `notCreated` with `SetError` type `invalidProperties` and a description naming the existing UID; CalDAV returns `no-uid-conflict` (403). **[native, verify exact error type]**
+- CE rejects a second event with the same `uid` in the same calendar: JMAP returns it in `notCreated` with `SetError` type `invalidProperties` and a description naming the existing UID; CalDAV returns `no-uid-conflict` (403). **[native, verified]** for the rejection and the single resulting event (batch 12, 14 `uid` race); the exact JMAP error type is `invalidProperties` on `uid` with description "An event with UID <uid> already exists." (`crates/jmap/src/calendar_event/mod.rs:207-211`, code-read; batch 12 records the type but does not assert it), and the CalDAV `no-uid-conflict` 403 is **[native, unverified]** black-box.
 - The deterministic `uid` prevents duplicate creation: CE rejects a second create with the same `uid` in a calendar. That is **not** proof of success. A duplicate-uid error, or the existence of an event with that `uid`, says nothing about whether an earlier update, removal or Replace unit was applied, nor whether the existing event matches the intended content.
 - After an ambiguous outcome (§9b), the client never re-sends blindly. It re-reads the account and classifies each operation against the intended result. Confirmed partial results are preserved.
 - CE does not provide request-level idempotency keys in v0.1. Execution records belong to the client.
@@ -191,7 +212,7 @@ Verified by code reading on 2026-12-07. Black-box confirmation is pending (M1 te
 
 ## 12. Reminder events
 
-Alarm scheduling is native and persistent: each alert is a stored task that survives restart and is re-armed for the next occurrence. **[native, verify]** CE delivers no email. **[CE-change]**
+Alarm scheduling is native and persistent: each alert is a stored task that survives restart and is re-armed for the next occurrence. **[native, verified]** (reminders 15, 18 restart recovery, 19b) CE delivers no email. **[CE-change]**
 
 - An alert with `action: "email"` emits one **reminder event** per firing, instead of an email. Alerts with `action: "display"` keep the native JMAP push / CalDAV client behaviour and emit no reminder event.
 - Delivery: durable at-least-once HTTP `POST` from CE to one operator-configured endpoint (for example a messaging adapter). Configuration (CE process environment): `EPCHRONOS_REMINDER_URL`, `EPCHRONOS_REMINDER_SECRET`, and `EPCHRONOS_REMINDER_ALLOW_INTERNAL=true`, which is required for a private, loopback or plain-`http` destination; otherwise only public `https` destinations are allowed. Redirects are not followed. If the URL or secret is unset, email alerts are logged as failed and not retried. Each attempt carries the same `id`. Non-2xx responses or timeouts are retried by the persistent task with backoff. Delivery is never lost on CE restart. Consumers MUST deduplicate on `id`. After an alert fires, the next alert of the same event is scheduled no earlier than the operator-configured minimum interval (`CalendarAlarm.minTriggerInterval`, default 1 h), so recurring occurrences closer together than that get no reminder for the intermediate occurrences. **[native]** Retries start 30–60 s after a failure and back off up to 6 h. A reminder still undelivered 24 h after it was due (native alarm grace) is dropped. `id` is stable across retries unless the tenant domain is renamed, or a floating-time trigger's time zone changes, between attempts. **[native]**
