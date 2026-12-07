@@ -45,9 +45,9 @@ class Calendar(unittest.TestCase):
         r = set_events(tok, acct, create={"e": event(u, "series", "2027-03-01T08:00:00", cal, recurrenceRule={
             "@type": "RecurrenceRule", "frequency": "weekly", "count": 6})})
         eid = r["created"]["e"]["id"]
-        r = set_events(tok, acct, update={eid: {
-            "recurrenceOverrides/2027-03-08T08:00:00": {"title": "moved", "start": "2027-03-08T09:00:00"},
-            "recurrenceOverrides/2027-03-15T08:00:00": {"excluded": True}}})
+        r = set_events(tok, acct, update={eid: {"recurrenceOverrides": {  # RFC 8620 PatchObject: a "recurrenceOverrides/<key>" pointer needs the parent to exist
+            "2027-03-08T08:00:00": {"title": "moved", "start": "2027-03-08T09:00:00"},
+            "2027-03-15T08:00:00": {"excluded": True}}}})
         self.assertIn(eid, r.get("updated", {}), r)
 
         occ = {o["recurrenceId"]: o for o in query_expanded(tok, acct, *WINDOW, cal_id=cal)}
