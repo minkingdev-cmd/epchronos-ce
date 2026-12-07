@@ -84,6 +84,10 @@ def configure():
             "dkimManagement": {"@type": "Manual"},
             "dnsManagement": {"@type": "Manual"},
         }}}, key)
+    # Operator setting: the native alarm scheduler computes the next alarm no earlier than now + minTriggerInterval
+    # (default 1 h). The recurring-reminder tests use occurrences 2 minutes apart, so lower it to 30 s.
+    alarm = singleton_id("CalendarAlarm")
+    set_ok("x:CalendarAlarm/set", {"update": {alarm: {"minTriggerInterval": 30000}}}, alarm)
     set_ok("x:NetworkListener/set", {"create": {"http": {
         "name": "http", "protocol": "http", "bind": {"127.0.0.1:18191": True}, "useTls": False, "implicitTls": False,
     }}}, "http")
