@@ -42,14 +42,16 @@ pub enum Event {
     },
     Update {
         account_id: u32,
-        trigger: UpdateTrigger,
     },
     Delivery {
         id: Id,
         members: watch::Receiver<Vec<u32>>,
         result: DeliveryResult,
     },
-    AccessChangedAll,
+    AccessChanged {
+        account_ids: Option<Vec<u32>>,
+        delivery_gate: watch::Sender<usize>,
+    },
     Reset,
 }
 
@@ -58,12 +60,6 @@ pub enum DeliveryResult {
     Success,
     Failure(PushBatch),
     Gone,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UpdateTrigger {
-    Subscription,
-    AccessChange,
 }
 
 impl PushBatch {
