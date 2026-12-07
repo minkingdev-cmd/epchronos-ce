@@ -664,13 +664,17 @@ impl Server {
     }
     // SPDX-SnippetEnd
 
-    pub fn invalidate_all_local_caches(&self) {
-        self.invalidate_all_local_negative_caches();
+    pub(super) fn invalidate_local_auth_caches(&self) {
         self.inner.cache.access_tokens.clear();
         self.inner
             .cache
             .grant_revocations
             .clear(&self.inner.cache.http_auth);
+    }
+
+    pub fn invalidate_all_local_caches(&self) {
+        self.invalidate_all_local_negative_caches();
+        self.invalidate_local_auth_caches();
         self.inner.cache.domains.clear();
         self.inner.cache.domain_names.clear();
         self.inner.cache.emails.clear();

@@ -17,7 +17,7 @@ use encodify::base64::LENIENT;
 use http_proto::{HttpRequest, HttpSessionData};
 use hyper::header;
 use mail_parser::Charset;
-use std::future::Future;
+use std::{future::Future, sync::Arc};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BasicLogin {
@@ -48,6 +48,14 @@ impl Authenticator for Server {
         let revocations = &self.inner.cache.grant_revocations;
         let epoch = revocations.epoch();
         if let Some((mechanism, token)) = req.authorization() {
+            // Read the epoch before checking the core so an old snapshot cannot
+            // repopulate the HTTP cache in the new epoch.
+            if !Arc::ptr_eq(&self.core, &self.inner.shared_core.load()) {
+                return Err(trc::AuthEvent::Failed
+                    .into_err()
+                    .details("Authentication configuration was reloaded"));
+            }
+
             // Check if the credentials are cached
             if let Some(http_cache) = self.inner.cache.http_auth.get(token) {
                 // Make sure the revision is still valid

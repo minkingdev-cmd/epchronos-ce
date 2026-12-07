@@ -168,6 +168,7 @@ impl Server {
                         if bootstrap.errors.is_empty() {
                             // Update core
                             self.inner.shared_core.store(core.into());
+                            self.invalidate_local_auth_caches();
 
                             // Update tracers
 
