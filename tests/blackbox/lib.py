@@ -39,6 +39,70 @@ def token(user, client="ce-test"):
     return r.json()["access_token"]
 
 
+# --- DPoP (RFC 9449) helpers -------------------------------------------------------------------------------
+# CE builds the expected htu from its configured public https URL (url_https), not from the Host header. The suite's
+# CE sets no STALWART_PUBLIC_URL and defaultHostname=localhost, so that is https://localhost (https://127.0.0.1 in a
+# dev_mode/stalwart_tests build). Override with BB_DPOP_ORIGIN.
+CE_DPOP_ORIGIN = os.environ.get("BB_DPOP_ORIGIN", "https://localhost")
+
+
+def b64u(b):
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+
+
+def dpop_key():
+    from cryptography.hazmat.primitives.asymmetric import ec
+    return ec.generate_private_key(ec.SECP256R1())
+
+
+def dpop_jwk(key):
+    n = key.public_key().public_numbers()
+    return {"kty": "EC", "crv": "P-256", "x": b64u(n.x.to_bytes(32, "big")), "y": b64u(n.y.to_bytes(32, "big"))}
+
+
+def jkt(key):
+    """RFC 7638 thumbprint of the key's public JWK."""
+    j = dpop_jwk(key)
+    canon = json.dumps({k: j[k] for k in ("crv", "kty", "x", "y")}, separators=(",", ":"), sort_keys=True)
+    return b64u(hashlib.sha256(canon.encode()).digest())
+
+
+def ath(access_token):
+    return b64u(hashlib.sha256(access_token.encode()).digest())
+
+
+def dpop_proof(key, method, url, access_token=None, jti=None, iat=None, typ="dpop+jwt"):
+    """Build a DPoP proof JWT (ES256) signed with `key`; `ath` is included when access_token is given."""
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+    header = {"typ": typ, "alg": "ES256", "jwk": dpop_jwk(key)}
+    claims = {"jti": jti or uuid.uuid4().hex, "htm": method, "htu": url, "iat": int(time.time()) if iat is None else iat}
+    if access_token is not None:
+        claims["ath"] = ath(access_token)
+    signing = b64u(json.dumps(header, separators=(",", ":")).encode()) + "." + \
+        b64u(json.dumps(claims, separators=(",", ":")).encode())
+    r, s = decode_dss_signature(key.sign(signing.encode(), ec.ECDSA(hashes.SHA256())))
+    return signing + "." + b64u(r.to_bytes(32, "big") + s.to_bytes(32, "big"))
+
+
+def dpop_token(user, key=None, client="ce-test-dpop"):
+    """Password-grant token from the DPoP-bound client; the token request carries a proof (htm POST, htu = token
+    endpoint). Returns (access_token, key); raises if Keycloak does not issue a token bound to `key`."""
+    key = key or dpop_key()
+    url = REALM + "/protocol/openid-connect/token"
+    r = requests.post(url, timeout=30, headers={"DPoP": dpop_proof(key, "POST", url)}, data={
+        "grant_type": "password", "client_id": client, "username": user,
+        "password": secrets()["user_password"]})
+    r.raise_for_status()
+    tok = r.json()["access_token"]
+    got = (payload(tok).get("cnf") or {}).get("jkt")
+    if got != jkt(key):
+        raise RuntimeError("Keycloak issued a token with cnf.jkt=%r, expected %r (token_type %r)"
+                           % (got, jkt(key), r.json().get("token_type")))
+    return tok, key
+
+
 def payload(tok):
     p = tok.split(".")[1]
     return json.loads(base64.urlsafe_b64decode(p + "=" * (-len(p) % 4)))
@@ -174,6 +238,16 @@ def bulk_import(tok, acct, events):
 def ce_pid():
     with open(os.path.join(STATE, "ce", "pid")) as f:
         return int(f.read())
+
+
+def ce_start_time():
+    """Unix start time of the CE process (from /proc)."""
+    pid = ce_pid()
+    with open("/proc/%d/stat" % pid) as f:
+        start_ticks = int(f.read().rsplit(")", 1)[1].split()[19])
+    with open("/proc/stat") as f:
+        btime = next(int(l.split()[1]) for l in f if l.startswith("btime"))
+    return btime + start_ticks / os.sysconf("SC_CLK_TCK")
 
 
 def ce_script(name):
