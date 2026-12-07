@@ -267,6 +267,7 @@ impl ExternalScopes {
 
 pub struct TokenContext<'x> {
     pub registry: &'x RegistryStore,
+    pub dpop: bool,
     pub is_resource: &'x (dyn Fn(&str) -> bool + Sync),
     pub is_first_party: &'x (dyn Fn(&str) -> bool + Sync),
 }
@@ -276,6 +277,7 @@ pub struct ExternalToken {
     pub tenant_binding: Option<TenantBinding>,
     pub access: TokenAccess,
     pub expires_at: Option<u64>,
+    pub jkt: Option<String>,
 }
 
 pub struct TenantBinding {

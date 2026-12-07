@@ -381,7 +381,17 @@ impl ToManageHttpResponse for &trc::Error {
                 | trc::AuthEvent::Error
                 | trc::AuthEvent::TokenExpired
                 | trc::AuthEvent::CredentialExpired,
-            ) => HttpResponse::unauthorized(challenge, resource_metadata),
+            ) => {
+                let response = HttpResponse::unauthorized(challenge, resource_metadata);
+                // RFC 9449 §7.1: DPoP failures carry a DPoP challenge.
+                match self.value(trc::Key::Code).and_then(|code| code.as_str()) {
+                    Some(code @ ("invalid_dpop_proof" | "invalid_token")) => response.with_header(
+                        header::WWW_AUTHENTICATE,
+                        format!("DPoP error=\"{code}\", algs=\"ES256 ES384 RS256 PS256 EdDSA\""),
+                    ),
+                    _ => response,
+                }
+            }
             _ => self.to_request_error().into_http_response(),
         }
     }
