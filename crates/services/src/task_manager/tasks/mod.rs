@@ -27,21 +27,6 @@ pub mod spam_classifier;
 
 use std::fmt::Write;
 
-pub(crate) struct SmtpRejection {
-    reason: String,
-    is_temporary: bool,
-}
-
-impl SmtpRejection {
-    pub(crate) fn new(stage: &str, response: &str) -> Self {
-        let response = response.trim();
-        SmtpRejection {
-            reason: format!("Server rejected {stage}: {response}"),
-            is_temporary: response.starts_with('4'),
-        }
-    }
-}
-
 pub(crate) fn append_error(errors: &mut String, error: std::fmt::Arguments<'_>) {
     if !errors.is_empty() {
         errors.push_str("; ");

@@ -14,7 +14,7 @@ chmod 600 "$w/admin_password" "$w/reminder_secret"
 
 start() {  # start <extra env...>; writes $w/pid
   env STALWART_RECOVERY_ADMIN="admin:$(cat "$w/admin_password")" STALWART_HOSTNAME=localhost \
-      EPCHRONOS_REMINDER_URL=http://127.0.0.1:18192/hook EPCHRONOS_REMINDER_SECRET="$(cat "$w/reminder_secret")" \
+      EPCHRONOS_REMINDER_URL=http://127.0.0.1:18192/hook EPCHRONOS_REMINDER_ALLOW_INTERNAL=true EPCHRONOS_REMINDER_SECRET="$(cat "$w/reminder_secret")" \
       "$@" "$BIN" -c "$cfg" >>"$w/stdout.log" 2>&1 &
   echo $! > "$w/pid"
   for _ in $(seq 120); do
