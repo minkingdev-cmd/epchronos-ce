@@ -153,6 +153,39 @@
    ]
   },
   {
+   "clientId": "ce-test-dpop",
+   "enabled": true,
+   "publicClient": true,
+   "directAccessGrantsEnabled": true,
+   "standardFlowEnabled": false,
+   "protocol": "openid-connect",
+   "attributes": {
+    "dpop.bound.access.tokens": "true"
+   },
+   "fullScopeAllowed": false,
+   "defaultClientScopes": [
+    "basic",
+    "profile",
+    "email",
+    "epchronos-tid",
+    "urn:ietf:params:oauth:scope:calendars"
+   ],
+   "optionalClientScopes": [],
+   "protocolMappers": [
+    {
+     "name": "epchronos-ce-audience",
+     "protocol": "openid-connect",
+     "protocolMapper": "oidc-audience-mapper",
+     "config": {
+      "included.custom.audience": "epchronos-ce",
+      "id.token.claim": "false",
+      "access.token.claim": "true",
+      "introspection.token.claim": "true"
+     }
+    }
+   ]
+  },
+  {
    "clientId": "wrong-aud",
    "enabled": true,
    "publicClient": true,
