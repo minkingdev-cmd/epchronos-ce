@@ -7,7 +7,7 @@
 use crate::{
     Server,
     auth::{
-        AccessToken, AuthRequest, DomainCache, TokenScope,
+        AccessToken, AuthRequest, DomainCache, RECOVERY_ADMIN_ID, TokenScope,
         credential::{ApiKey, AppPassword},
         oauth::{
             GrantType,
@@ -170,6 +170,7 @@ impl Server {
                     if let Some(account_id) =
                         self.impersonated_account_id(username.account()).await?
                     {
+                        self.assert_unbound_login_by_id(account_id).await?;
                         trc::event!(
                             Auth(trc::AuthEvent::Success),
                             AccountName = CompactString::from(address),
@@ -305,6 +306,11 @@ impl Server {
                 .await?
                 {
                     SecretVerificationResult::Valid => {
+                        self.assert_unbound_login(
+                            account.domain_id,
+                            account.oidc_issuer.as_deref(),
+                        )
+                        .await?;
                         is_alias_login = account.name != auth_as_local;
                         self.access_token(account_id)
                             .await
@@ -353,6 +359,7 @@ impl Server {
             let address = username.account().address();
             let master_address = auth_as_address;
             if let Some(account_id) = self.impersonated_account_id(username.account()).await? {
+                self.assert_unbound_login_by_id(account_id).await?;
                 trc::event!(
                     Auth(trc::AuthEvent::Success),
                     AccountName = CompactString::from(address),
@@ -562,6 +569,10 @@ impl Server {
         let token_scope = self
             .oauth_grant_scope(grant.id, token_info.account_id)
             .await?;
+        if token_info.account_id != RECOVERY_ADMIN_ID {
+            self.assert_unbound_login_by_id(token_info.account_id)
+                .await?;
+        }
 
         let access_token = AccessToken::renew(inner, None, Some(token_scope), req.remote_ip)?;
         trc::event!(
@@ -593,6 +604,25 @@ impl Server {
         }
 
         Ok(None)
+    }
+
+    async fn assert_unbound_login_by_id(&self, account_id: u32) -> trc::Result<()> {
+        let (domain_id, issuer) = match self
+            .registry()
+            .object::<structs::Account>(account_id.into())
+            .await?
+        {
+            Some(structs::Account::User(account)) => (account.domain_id, account.oidc_issuer),
+            Some(structs::Account::Group(account)) => (account.domain_id, None),
+            Some(structs::Account::Resource(account)) => (account.domain_id, None),
+            None => {
+                return Err(trc::AuthEvent::Failed
+                    .into_err()
+                    .details("Account not found"));
+            }
+        };
+        self.assert_unbound_login(domain_id, issuer.as_deref())
+            .await
     }
 
     async fn validate_credential(
@@ -649,6 +679,8 @@ impl Server {
                             .reason("Credential has expired"));
                     }
 
+                    self.assert_unbound_login(account.domain_id, account.oidc_issuer.as_deref())
+                        .await?;
                     trc::event!(
                         Auth(trc::AuthEvent::Success),
                         AccountName = account.name.clone(),

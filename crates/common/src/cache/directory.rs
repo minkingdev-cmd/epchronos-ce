@@ -83,7 +83,7 @@ impl Server {
             Some(account_id) => {
                 let current_account = self
                     .registry()
-                    .get(ObjectId::new(ObjectType::Account, account_id.into()))
+                    .get_fresh(ObjectId::new(ObjectType::Account, account_id.into()))
                     .await
                     .caused_by(trc::location!())?
                     .ok_or_else(|| {
@@ -117,6 +117,13 @@ impl Server {
                     return Err(trc::AuthEvent::Failed
                         .into_err()
                         .details("OIDC issuer does not own the user account"));
+                }
+                if !primary_only
+                    && let ObjectInner::Account(current) = &current_account.inner
+                    && let Account::User(user) = current.as_ref()
+                {
+                    self.assert_unbound_login(user.domain_id, user.oidc_issuer.as_deref())
+                        .await?;
                 }
                 // SPDX-SnippetBegin
                 // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
@@ -265,6 +272,9 @@ impl Server {
                 }
             }
             None => {
+                if !primary_only {
+                    self.assert_unbound_login(domain.id.into(), None).await?;
+                }
                 // SPDX-SnippetBegin
                 // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
                 // SPDX-License-Identifier: LicenseRef-SEL
@@ -368,6 +378,27 @@ impl Server {
                         .reason(failure)),
                 }
             }
+        }
+    }
+
+    pub(crate) async fn assert_unbound_login(
+        &self,
+        domain_id: Id,
+        issuer: Option<&str>,
+    ) -> trc::Result<()> {
+        if issuer.is_some()
+            || self
+                .registry()
+                .get_fresh(ObjectId::new(ObjectType::Domain, domain_id))
+                .await
+                .caused_by(trc::location!())?
+                .is_none_or(|domain| Domain::from(domain).tenant_binding.is_some())
+        {
+            Err(trc::AuthEvent::Failed
+                .into_err()
+                .details("Account requires tenant-bound OIDC authentication"))
+        } else {
+            Ok(())
         }
     }
 
