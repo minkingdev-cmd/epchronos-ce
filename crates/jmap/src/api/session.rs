@@ -9,14 +9,12 @@ use common::{
     auth::{AccessToken, oauth::scope::OAuthScopes},
 };
 use jmap_proto::request::capability::{
-    Account, BaseCapabilities, Capabilities, Capability, CapabilityIds, EmptyCapabilities,
-    PrincipalOwnerCapabilities, Session,
+    Account, BaseCapabilities, Capabilities, Capability, CapabilityIds, EmptyCapabilities, Session,
 };
 use registry::schema::enums::Permission;
 use std::future::Future;
 use trc::AddContext;
 use types::id::Id;
-use utils::map::vec_map::VecMap;
 
 pub trait SessionHandler: Sync + Send {
     fn handle_session_resource(
@@ -38,21 +36,13 @@ pub trait JmapAccount {
 
 impl JmapAccount for Server {
     fn jmap_account(&self, access_token: &AccessToken, account_id: u32, name: String) -> Account {
-        let mut account_capabilities =
-            VecMap::with_capacity(self.core.jmap.capabilities.account.len() + 1);
-        account_capabilities.extend(self.jmap_account_capabilities(access_token, account_id));
-        account_capabilities.append(
-            Capability::PrincipalsOwner,
-            Capabilities::PrincipalsOwner(PrincipalOwnerCapabilities {
-                account_id_for_principal: Id::from(access_token.account_id()),
-                principal_id: Id::from(account_id),
-            }),
-        );
         Account {
             name,
             is_personal: account_id == access_token.account_id(),
             is_read_only: access_token.is_read_only(account_id),
-            account_capabilities,
+            account_capabilities: self
+                .jmap_account_capabilities(access_token, account_id)
+                .collect(),
         }
     }
 
@@ -64,49 +54,22 @@ impl JmapAccount for Server {
         let base_capabilities = &self.core.jmap.capabilities;
         let is_owner = access_token.is_member(account_id);
         let current_user_principal_id = Some(Id::from(access_token.account_id()));
-        let supports_private = access_token.has_permission(Permission::JmapMetadataPrivate);
-        let capability_ids = access_token
-            .account_capabilities(base_capabilities)
-            .filter(|capability| {
-                is_owner
-                    || !matches!(
-                        capability,
-                        Capability::Submission
-                            | Capability::Mdn
-                            | Capability::VacationResponse
-                            | Capability::Sieve
-                            | Capability::Quota
-                            | Capability::EmailPush
-                            | Capability::Stalwart
-                    )
+        access_token
+            .account_capabilities()
+            .filter(move |capability| {
+                is_owner || !matches!(capability, Capability::Quota | Capability::Stalwart)
             })
-            .collect::<CapabilityIds>();
-
-        Capability::all_capabilities()
-            .iter()
-            .copied()
-            .filter(move |capability| capability_ids.contains(*capability))
-            .filter_map(move |capability| {
-                let create_permission = match capability {
-                    Capability::Mail => Some(Permission::JmapMailboxCreate),
-                    Capability::Contacts => Some(Permission::JmapAddressBookCreate),
-                    Capability::Calendars => Some(Permission::JmapCalendarCreate),
-                    Capability::FileNode => Some(Permission::JmapFileNodeCreate),
-                    _ => None,
-                };
+            .map(move |capability| {
                 let may_create = is_owner
-                    && create_permission
-                        .is_none_or(|permission| access_token.has_permission(permission));
+                    && (capability != Capability::Calendars
+                        || access_token.has_permission(Permission::JmapCalendarCreate));
                 let capabilities = match base_capabilities.account.get(&capability) {
-                    Some(Capabilities::Metadata(metadata)) => Capabilities::Metadata(
-                        metadata.to_account_capabilities(capability_ids, supports_private)?,
-                    ),
                     Some(capabilities) => {
                         capabilities.to_account_capabilities(current_user_principal_id, may_create)
                     }
                     None => Capabilities::Empty(EmptyCapabilities::default()),
                 };
-                Some((capability, capabilities))
+                (capability, capabilities)
             })
     }
 }
@@ -117,7 +80,7 @@ impl SessionHandler for Server {
         base_url: String,
         access_token: &AccessToken,
     ) -> trc::Result<Session> {
-        let mut session = Session::new(base_url, &self.core.jmap.capabilities);
+        let mut session = new_session(base_url, &self.core.jmap.capabilities);
         session.set_state(access_token.session_state());
         if access_token.oauth_scopes().is_some() {
             for capability in Capability::all_capabilities() {
@@ -139,14 +102,8 @@ impl SessionHandler for Server {
             access_token.account_id(),
             account.name().to_string(),
         );
-        for capability in access_token.account_capabilities(&self.core.jmap.capabilities) {
-            if capability != Capability::Metadata
-                || primary_account
-                    .account_capabilities
-                    .contains_key(&Capability::Metadata)
-            {
-                session.primary_accounts.append(capability, account_id);
-            }
+        for capability in access_token.account_capabilities() {
+            session.primary_accounts.append(capability, account_id);
         }
         session.accounts.append(account_id, primary_account);
 
@@ -170,72 +127,64 @@ impl SessionHandler for Server {
             );
         }
 
-        if !session.accounts.values().any(|account| {
-            account
-                .account_capabilities
-                .contains_key(&Capability::Metadata)
-        }) {
-            session.capabilities.remove(&Capability::Metadata);
-        }
-
         Ok(session)
     }
 }
 
 trait AccountCapabilities {
-    fn account_capabilities(
-        &self,
-        base_capabilities: &BaseCapabilities,
-    ) -> impl Iterator<Item = Capability>;
+    fn account_capabilities(&self) -> impl Iterator<Item = Capability>;
 }
 
 impl AccountCapabilities for AccessToken {
-    fn account_capabilities(
-        &self,
-        base_capabilities: &BaseCapabilities,
-    ) -> impl Iterator<Item = Capability> {
+    fn account_capabilities(&self) -> impl Iterator<Item = Capability> {
         Capability::all_capabilities()
             .iter()
             .filter(move |capability| {
                 let permission = match capability {
-                    Capability::Mail | Capability::MailShare | Capability::EmailPush => {
-                        Permission::JmapEmailGet
-                    }
-                    Capability::Submission | Capability::Mdn => {
-                        Permission::JmapEmailSubmissionCreate
-                    }
-                    Capability::VacationResponse => Permission::JmapVacationResponseGet,
-                    Capability::Contacts => Permission::JmapContactCardGet,
-                    Capability::ContactsParse => Permission::JmapContactCardParse,
                     Capability::Calendars => Permission::JmapCalendarEventGet,
                     Capability::CalendarsParse => Permission::JmapCalendarEventParse,
-                    Capability::Sieve => Permission::JmapSieveScriptGet,
                     Capability::Blob => Permission::JmapBlobGet,
                     Capability::Quota => Permission::JmapQuotaGet,
-                    Capability::FileNode => Permission::JmapFileNodeGet,
-                    Capability::Metadata
-                        if base_capabilities
-                            .account
-                            .contains_key(&Capability::Metadata) =>
-                    {
-                        Permission::JmapMetadataGet
-                    }
                     Capability::WebSocket
                     | Capability::Principals
                     | Capability::PrincipalsAvailability
                     | Capability::Stalwart => return true,
-                    Capability::Core
-                    | Capability::PrincipalsOwner
-                    | Capability::WebPushVapid
-                    | Capability::Metadata => {
-                        return false;
-                    }
+                    _ => return false,
                 };
                 self.has_permission(permission)
             })
             .filter(|capability| self.allows_oauth_scopes(capability_scopes(**capability)))
             .copied()
     }
+}
+
+pub fn new_session(base_url: impl Into<String>, base_capabilities: &BaseCapabilities) -> Session {
+    let mut session = Session::new(base_url, base_capabilities);
+    for &capability in Capability::all_capabilities() {
+        if !is_calendar_capability(capability) {
+            session.capabilities.remove(&capability);
+        }
+    }
+    session.capabilities.append(
+        Capability::Stalwart,
+        Capabilities::Empty(EmptyCapabilities::default()),
+    );
+    session
+}
+
+pub(crate) fn is_calendar_capability(capability: Capability) -> bool {
+    matches!(
+        capability,
+        Capability::Core
+            | Capability::Calendars
+            | Capability::CalendarsParse
+            | Capability::Principals
+            | Capability::PrincipalsAvailability
+            | Capability::Blob
+            | Capability::Quota
+            | Capability::WebSocket
+            | Capability::Stalwart
+    )
 }
 
 pub fn capability_scopes(capability: Capability) -> OAuthScopes {
@@ -265,14 +214,12 @@ pub fn capability_scopes(capability: Capability) -> OAuthScopes {
 }
 
 pub fn allowed_capabilities(access_token: &AccessToken, using: CapabilityIds) -> CapabilityIds {
-    if access_token.oauth_scopes().is_none() {
-        return using;
-    }
     Capability::all_capabilities()
         .iter()
         .copied()
         .filter(|capability| {
             using.contains(*capability)
+                && is_calendar_capability(*capability)
                 && access_token.allows_oauth_scopes(capability_scopes(*capability))
         })
         .collect()
