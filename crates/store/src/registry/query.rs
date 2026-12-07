@@ -222,6 +222,21 @@ impl RegistryStore {
             .await
     }
 
+    pub async fn domain_id_by_tenant_binding(
+        &self,
+        binding: &str,
+    ) -> trc::Result<Option<ObjectId>> {
+        self.store()
+            .get_value_fresh(ValueKey::from(ValueClass::Registry(
+                RegistryClass::PrimaryKey {
+                    object_id: Some(ObjectType::Domain.to_id()),
+                    index_id: Property::TenantBinding.to_id(),
+                    key: binding.as_bytes().to_vec(),
+                },
+            )))
+            .await
+    }
+
     pub async fn first_primary_key(
         &self,
         object_type: Option<ObjectType>,

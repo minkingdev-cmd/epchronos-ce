@@ -89,6 +89,7 @@ impl OpenIdDirectory {
         Self::new(OidcConfig {
             issuer_url: config.issuer_url,
             claim_username: config.claim_username,
+            claim_tenant: config.claim_tenant,
             claim_name: config.claim_name,
             claim_groups: config.claim_groups,
             username_domain: config.username_domain,

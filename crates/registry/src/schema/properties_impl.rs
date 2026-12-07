@@ -1995,6 +1995,7 @@ impl EnumImpl for Property {
             b"cipher" => Property::Cipher,
             b"claimGroups" => Property::ClaimGroups,
             b"claimName" => Property::ClaimName,
+            b"claimTenant" => Property::ClaimTenant,
             b"claimUsername" => Property::ClaimUsername,
             b"clearKeywords" => Property::ClearKeywords,
             b"cleartext" => Property::Cleartext,
@@ -2863,6 +2864,7 @@ impl EnumImpl for Property {
             b"teamId" => Property::TeamId,
             b"tempFailOnError" => Property::TempFailOnError,
             b"tenancyOcid" => Property::TenancyOcid,
+            b"tenantBinding" => Property::TenantBinding,
             b"tenantId" => Property::TenantId,
             b"text" => Property::Text,
             b"textBody" => Property::TextBody,
@@ -3159,6 +3161,7 @@ impl EnumImpl for Property {
             Property::Cipher => "cipher",
             Property::ClaimGroups => "claimGroups",
             Property::ClaimName => "claimName",
+            Property::ClaimTenant => "claimTenant",
             Property::ClaimUsername => "claimUsername",
             Property::ClearKeywords => "clearKeywords",
             Property::Cleartext => "cleartext",
@@ -4301,6 +4304,7 @@ impl EnumImpl for Property {
             Property::Template => "template",
             // SPDX-SnippetEnd
             Property::TenancyOcid => "tenancyOcid",
+            Property::TenantBinding => "tenantBinding",
             Property::TenantId => "tenantId",
             // SPDX-SnippetBegin
             // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
@@ -4664,6 +4668,7 @@ impl EnumImpl for Property {
             1058 => Some(Property::Cipher),
             709 => Some(Property::ClaimGroups),
             708 => Some(Property::ClaimName),
+            1167 => Some(Property::ClaimTenant),
             706 => Some(Property::ClaimUsername),
             1101 => Some(Property::ClearKeywords),
             807 => Some(Property::Cleartext),
@@ -5806,6 +5811,7 @@ impl EnumImpl for Property {
             205 => Some(Property::Template),
             // SPDX-SnippetEnd
             393 => Some(Property::TenancyOcid),
+            1168 => Some(Property::TenantBinding),
             131 => Some(Property::TenantId),
             // SPDX-SnippetBegin
             // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
@@ -5953,7 +5959,7 @@ impl EnumImpl for Property {
         }
     }
 
-    const COUNT: usize = 1167;
+    const COUNT: usize = 1169;
 }
 
 impl serde::Serialize for Property {
@@ -6305,6 +6311,11 @@ impl ObjectType {
                 // SPDX-SnippetEnd
             ],
             ObjectType::Domain => vec![
+                IndexSchema::new(
+                    Property::TenantBinding,
+                    IndexSchemaType::Unique,
+                    IndexSchemaValueType::Keyword,
+                ),
                 IndexSchema::new(
                     Property::Text,
                     IndexSchemaType::Search,

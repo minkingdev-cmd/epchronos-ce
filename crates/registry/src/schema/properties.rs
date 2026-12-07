@@ -583,6 +583,7 @@ pub enum Property {
     Cipher = 1058,
     ClaimGroups = 709,
     ClaimName = 708,
+    ClaimTenant = 1167,
     ClaimUsername = 706,
     ClearKeywords = 1101,
     Cleartext = 807,
@@ -1725,6 +1726,7 @@ pub enum Property {
     Template = 205,
     // SPDX-SnippetEnd
     TenancyOcid = 393,
+    TenantBinding = 1168,
     TenantId = 131,
     // SPDX-SnippetBegin
     // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>

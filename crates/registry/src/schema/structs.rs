@@ -3086,6 +3086,8 @@ pub struct Domain {
     #[serde(rename = "allowScimProvisioning")]
     pub allow_scim_provisioning: bool,
     // SPDX-SnippetEnd
+    #[serde(rename = "tenantBinding")]
+    pub tenant_binding: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -5055,6 +5057,8 @@ pub struct OidcDirectory {
     #[serde(rename = "trustedProvider")]
     pub trusted_provider: bool,
     // SPDX-SnippetEnd
+    #[serde(rename = "claimTenant")]
+    pub claim_tenant: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

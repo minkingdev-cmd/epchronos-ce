@@ -82,6 +82,7 @@ impl Inner {
 pub struct CacheInvalidationBuilder {
     changes: AHashSet<CacheInvalidation>,
     revoke_oauth_grants: Vec<u32>,
+    domain_access_tokens: AHashSet<u32>,
     // SPDX-SnippetBegin
     // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
     // SPDX-License-Identifier: LicenseRef-SEL
@@ -266,6 +267,12 @@ impl CacheInvalidationBuilder {
                     self.invalidate(CacheInvalidation::DomainNegative);
                 }
 
+                if current.tenant_binding != new.tenant_binding
+                    || (current.tenant_binding.is_some() && current.enable && !new.enable)
+                {
+                    self.domain_access_tokens.insert(id);
+                }
+
                 // SPDX-SnippetBegin
                 // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
                 // SPDX-License-Identifier: LicenseRef-SEL
@@ -377,9 +384,12 @@ impl CacheInvalidationBuilder {
                 self.invalidate(CacheInvalidation::GroupwareResources(id));
                 self.invalidate(CacheInvalidation::MessageCache(id));
             }
-            ObjectInner::Domain(_) => {
+            ObjectInner::Domain(domain) => {
                 self.invalidate(CacheInvalidation::Domain(id));
                 self.invalidate(CacheInvalidation::DomainLogo(id));
+                if domain.tenant_binding.is_some() {
+                    self.domain_access_tokens.insert(id);
+                }
             }
             ObjectInner::DkimSignature(object) => {
                 self.invalidate(CacheInvalidation::DkimSignature(
@@ -527,6 +537,18 @@ impl Server {
         }
         // SPDX-SnippetEnd
 
+        for domain_id in std::mem::take(&mut changes.domain_access_tokens) {
+            let account_ids = self
+                .registry()
+                .query::<RoaringBitmap>(
+                    RegistryQuery::new(ObjectType::Account)
+                        .equal(Property::DomainId, u64::from(domain_id)),
+                )
+                .await?;
+            changes
+                .changes
+                .extend(account_ids.into_iter().map(CacheInvalidation::AccessToken));
+        }
         let mut changes = changes.changes;
         if changes.is_empty() {
             return Ok(());

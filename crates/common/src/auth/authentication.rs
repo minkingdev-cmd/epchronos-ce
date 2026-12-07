@@ -19,7 +19,7 @@ use crate::{
 use compact_str::CompactString;
 use directory::{
     Credentials, Directory, Recipient,
-    backend::oidc::{ExternalToken, TokenAccess, TokenContext},
+    backend::oidc::{ExternalToken, TenantBinding, TokenAccess, TokenContext},
     core::secret::{SecretVerificationResult, verify_mfa_secret_hash, verify_secret_hash},
 };
 use encodify::base64::URL_SAFE_NO_PAD;
@@ -263,7 +263,7 @@ impl Server {
             self.assert_account_directory(&directory_account.email, directory)
                 .await?;
             is_alias_login = directory_account.email != auth_as_address;
-            self.build_directory_token(directory_account, req.remote_ip)
+            self.build_directory_token(directory_account, None, req.remote_ip)
                 .await
         } else if let Some(account_id) =
             self.account_id_from_parts(auth_as_local, domain.id).await?
@@ -429,8 +429,17 @@ impl Server {
                     let expires_in = external.expires_at.map(|exp| exp.saturating_sub(now()));
                     let account_name = CompactString::from(external.account.email.as_str());
                     let access_token = self
-                        .build_directory_token(external.account, req.remote_ip)
+                        .build_directory_token(
+                            external.account,
+                            external.tenant_binding.as_ref(),
+                            req.remote_ip,
+                        )
                         .await?;
+                    // An in-flight login must not repopulate the cache under an old binding.
+                    if let Some(binding) = &external.tenant_binding {
+                        self.assert_oidc_tenant_binding(binding, &account_name)
+                            .await?;
+                    }
                     trc::event!(
                         Auth(trc::AuthEvent::Success),
                         AccountName = account_name,
@@ -474,6 +483,7 @@ impl Server {
             .authenticate_token(
                 token,
                 &TokenContext {
+                    registry: self.registry(),
                     is_resource: &|audience| {
                         let audience = audience.strip_suffix('/').unwrap_or(audience);
                         resources
@@ -694,9 +704,12 @@ impl Server {
     async fn build_directory_token(
         &self,
         account: directory::Account,
+        tenant_binding: Option<&TenantBinding>,
         remote_ip: IpAddr,
     ) -> trc::Result<AccessToken> {
-        let account = self.synchronize_account(account).await?;
+        let account = self
+            .synchronize_directory_account(account, tenant_binding)
+            .await?;
         self.access_token_from_account(account.id, account.account)
             .await
             .and_then(|token| AccessToken::new(token, remote_ip))

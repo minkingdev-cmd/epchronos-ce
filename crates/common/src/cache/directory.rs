@@ -6,12 +6,13 @@
 
 use crate::{Server, auth::DomainCache, cache::invalidate::CacheInvalidationBuilder};
 use compact_str::CompactString;
+use directory::backend::oidc::TenantBinding;
 use registry::{
     schema::{
         prelude::{Object, ObjectInner, ObjectType},
         structs::{
-            Account, Credential, EmailAlias, GroupAccount, PasswordCredential, Roles, UserAccount,
-            UserRoles,
+            Account, Credential, Domain, EmailAlias, GroupAccount, PasswordCredential, Roles,
+            UserAccount, UserRoles,
         },
     },
     types::{datetime::UTCDateTime, id::ObjectId, list::List},
@@ -37,40 +38,45 @@ impl Server {
         &self,
         account: directory::Account,
     ) -> trc::Result<AccountWithId> {
-        Box::pin(self.sync_account(account)).await
+        self.synchronize_directory_account(account, None).await
+    }
+
+    pub(crate) async fn synchronize_directory_account(
+        &self,
+        account: directory::Account,
+        tenant_binding: Option<&TenantBinding>,
+    ) -> trc::Result<AccountWithId> {
+        Box::pin(self.sync_account(account, tenant_binding)).await
     }
 
     pub async fn synchronize_group(&self, group: directory::Group) -> trc::Result<u32> {
-        Box::pin(self.sync_group(group, false)).await
+        Box::pin(self.sync_group(group, None)).await
     }
 
-    async fn sync_account(&self, account: directory::Account) -> trc::Result<AccountWithId> {
+    async fn sync_account(
+        &self,
+        account: directory::Account,
+        tenant_binding: Option<&TenantBinding>,
+    ) -> trc::Result<AccountWithId> {
         let (local, domain) = self.validate_address(&account.email).await?;
-        // The OIDC tenant namespace must resolve to primary identities, not aliases.
-        let oidc_identity = account.email.rsplit_once('@').and_then(|(_, name)| {
-            name.strip_prefix('t')
-                .and_then(|name| name.strip_suffix(".epchronos.internal"))
-                .filter(|tid| !tid.is_empty() && tid.bytes().all(|c| c.is_ascii_digit()))
-                .filter(|_| {
-                    self.get_directory_for_cached_domain(&domain)
-                        .is_some_and(|directory| {
-                            matches!(directory.as_ref(), directory::Directory::OpenId(_))
-                        })
-                })
-                .map(|_| name)
-        });
-        let primary_only = oidc_identity.is_some();
-        if oidc_identity.is_some_and(|name| name != domain.name()) {
-            return Err(trc::AuthEvent::Failed
-                .into_err()
-                .details("OIDC tenant domain must be a primary domain"));
-        }
-
-        match self
+        let account_id = self
             .account_id_from_parts(local, domain.id)
             .await
-            .caused_by(trc::location!())?
-        {
+            .caused_by(trc::location!())?;
+
+        // Recheck the binding against the primary domain after resolving address aliases.
+        let primary_only = tenant_binding.is_some();
+        if let Some(binding) = tenant_binding {
+            if binding.domain_id.id().document_id() != domain.id {
+                return Err(trc::AuthEvent::Failed
+                    .into_err()
+                    .details("OIDC tenant binding does not match the resolved domain"));
+            }
+            self.assert_oidc_tenant_binding(binding, &account.email)
+                .await?;
+        }
+
+        match account_id {
             Some(account_id) => {
                 let current_account = self
                     .registry()
@@ -167,7 +173,7 @@ impl Server {
                                     email,
                                     ..Default::default()
                                 },
-                                primary_only,
+                                primary_only.then_some(domain.id),
                             )
                             .await
                             .caused_by(trc::location!())?
@@ -283,7 +289,7 @@ impl Server {
                                 email,
                                 ..Default::default()
                             },
-                            primary_only,
+                            primary_only.then_some(domain.id),
                         )
                         .await
                         .caused_by(trc::location!())?
@@ -342,15 +348,50 @@ impl Server {
         }
     }
 
-    async fn sync_group(&self, group: directory::Group, primary_only: bool) -> trc::Result<u32> {
+    pub(crate) async fn assert_oidc_tenant_binding(
+        &self,
+        binding: &TenantBinding,
+        email: &str,
+    ) -> trc::Result<()> {
+        let primary_domain = self
+            .registry()
+            .get_fresh(binding.domain_id)
+            .await
+            .caused_by(trc::location!())?
+            .map(Domain::from);
+        if primary_domain.is_some_and(|primary| {
+            primary.enable
+                && primary.tenant_binding.as_deref() == Some(binding.value.as_str())
+                && email
+                    .rsplit_once('@')
+                    .is_some_and(|(_, name)| name == primary.name)
+        }) {
+            Ok(())
+        } else {
+            Err(trc::AuthEvent::Failed
+                .into_err()
+                .details("OIDC tenant binding does not match an enabled primary domain"))
+        }
+    }
+
+    async fn sync_group(
+        &self,
+        group: directory::Group,
+        primary_domain_id: Option<u32>,
+    ) -> trc::Result<u32> {
         let (local, domain) = self.validate_address(&group.email).await?;
+        if primary_domain_id.is_some_and(|id| id != domain.id) {
+            return Err(trc::AuthEvent::Failed
+                .into_err()
+                .details("OIDC group does not match the tenant domain"));
+        }
 
         match self
             .account_id_from_parts(local, domain.id)
             .await
             .caused_by(trc::location!())?
         {
-            Some(account_id) if primary_only => {
+            Some(account_id) if primary_domain_id.is_some() => {
                 let current = self
                     .registry()
                     .object::<Account>(account_id.into())
