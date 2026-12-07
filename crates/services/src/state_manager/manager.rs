@@ -10,12 +10,11 @@ use common::{
     ipc::{BroadcastEvent, PushEvent},
 };
 use std::sync::Arc;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
 use trc::ServerEvent;
 
 pub fn spawn_push_router(inner: Arc<Inner>, mut change_rx: mpsc::Receiver<PushEvent>) {
-    let (delivery_gate, delivery_rx) = watch::channel(0);
-    let push_tx = spawn_push_manager(inner.clone(), delivery_rx);
+    let push_tx = spawn_push_manager(inner.clone());
 
     tokio::spawn(async move {
         while let Some(event) = change_rx.recv().await {
@@ -40,7 +39,15 @@ pub fn spawn_push_router(inner: Arc<Inner>, mut change_rx: mpsc::Receiver<PushEv
                 }
 
                 PushEvent::Publish { notification } => {
-                    if push_tx.send(Event::Push { notification }).await.is_err() {
+                    let epoch = inner.cache.grant_revocations.epoch();
+                    if push_tx
+                        .send(Event::Push {
+                            notification,
+                            epoch,
+                        })
+                        .await
+                        .is_err()
+                    {
                         trc::event!(
                             Server(ServerEvent::ThreadError),
                             Details = "Error sending push updates.",
@@ -77,17 +84,12 @@ pub fn spawn_push_router(inner: Arc<Inner>, mut change_rx: mpsc::Receiver<PushEv
                 }
 
                 PushEvent::AccessChangedAll | PushEvent::AccessChanged { .. } => {
-                    // Close the gate here, before the manager can queue or await owner loads.
-                    delivery_gate.send_modify(|pending| *pending += 1);
                     let account_ids = match event {
                         PushEvent::AccessChanged { account_ids } => Some(account_ids),
                         _ => None,
                     };
                     if push_tx
-                        .send(Event::AccessChanged {
-                            account_ids,
-                            delivery_gate: delivery_gate.clone(),
-                        })
+                        .send(Event::AccessChanged { account_ids })
                         .await
                         .is_err()
                     {

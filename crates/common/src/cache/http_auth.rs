@@ -5,6 +5,7 @@
  */
 
 use crate::{HttpAuthCache, auth::TokenScope};
+use parking_lot::{Mutex, MutexGuard};
 use quick_cache::sync::DefaultLifecycle;
 use siphasher::sip128::{Hasher128, SipHasher13};
 use std::{
@@ -32,10 +33,30 @@ pub struct HttpAuthKey([u64; 2]);
 pub struct HttpAuthKeyHasher(u64);
 
 #[derive(Debug, Default)]
-pub struct GrantRevocations(AtomicU64);
+pub struct GrantRevocations {
+    epoch: AtomicU64,
+    change: Mutex<()>,
+}
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RevocationEpoch(u64);
+
+pub(super) struct RevocationChange<'a> {
+    epoch: &'a AtomicU64,
+    _lock: MutexGuard<'a, ()>,
+}
+
+impl Drop for RevocationChange<'_> {
+    fn drop(&mut self) {
+        self.epoch.fetch_add(1, Ordering::Release);
+    }
+}
+
+impl RevocationEpoch {
+    fn is_stable(self) -> bool {
+        self.0 & 1 == 0
+    }
+}
 
 impl HttpAuthEntries {
     pub fn new(weight_capacity: u64) -> Self {
@@ -91,7 +112,7 @@ impl HttpAuthEntries {
         self.entries.insert(key, entry);
     }
 
-    fn clear(&self) {
+    pub(super) fn clear(&self) {
         self.entries.clear();
     }
 }
@@ -99,7 +120,27 @@ impl HttpAuthEntries {
 impl GrantRevocations {
     #[inline]
     pub fn epoch(&self) -> RevocationEpoch {
-        RevocationEpoch(self.0.load(Ordering::Acquire))
+        RevocationEpoch(self.epoch.load(Ordering::Acquire))
+    }
+
+    pub fn stable_epoch(&self) -> RevocationEpoch {
+        let _lock = self.change.lock();
+        self.epoch()
+    }
+
+    // Hand off one request synchronously. The caller awaits it after releasing the lock.
+    pub fn admit<T>(&self, epoch: RevocationEpoch, hand_off: impl FnOnce() -> T) -> Option<T> {
+        let _lock = self.change.lock();
+        (self.epoch() == epoch).then(hand_off)
+    }
+
+    pub(super) fn begin_change(&self) -> RevocationChange<'_> {
+        let lock = self.change.lock();
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        RevocationChange {
+            epoch: &self.epoch,
+            _lock: lock,
+        }
     }
 
     pub fn insert(
@@ -109,7 +150,7 @@ impl GrantRevocations {
         entry: HttpAuthCache,
         epoch: RevocationEpoch,
     ) {
-        if self.epoch() == epoch {
+        if epoch.is_stable() && self.epoch() == epoch {
             let key = entries.key(token);
             entries.insert(key, entry);
             if self.epoch() != epoch {
@@ -119,23 +160,13 @@ impl GrantRevocations {
     }
 
     pub fn evict(&self, entries: &HttpAuthEntries, grant_ids: &[u64]) {
-        self.advance();
+        let _change = self.begin_change();
         entries.retain(|entry| {
             entry
                 .token_scope
                 .and_then(TokenScope::grant_id)
                 .is_none_or(|grant_id| !grant_ids.contains(&grant_id))
         });
-    }
-
-    pub fn clear(&self, entries: &HttpAuthEntries) {
-        self.advance();
-        entries.clear();
-    }
-
-    #[inline]
-    fn advance(&self) {
-        self.0.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -177,6 +208,43 @@ impl BuildHasher for HttpAuthKeyHasher {
 impl CacheItemWeight for HttpAuthKey {
     fn weight(&self) -> u64 {
         size_of::<HttpAuthKey>() as u64
+    }
+}
+
+#[cfg(test)]
+mod epoch_tests {
+    use super::*;
+
+    #[test]
+    fn writers_serialize_and_stale_epochs_cannot_admit() {
+        let revocations = GrantRevocations::default();
+        let initial = revocations.stable_epoch();
+        let handoff = revocations.admit(initial, || "admitted");
+        let first = revocations.begin_change();
+        assert!(!revocations.epoch().is_stable());
+        assert!(revocations.change.try_lock().is_none());
+
+        std::thread::scope(|threads| {
+            let second = threads.spawn(|| {
+                let _change = revocations.begin_change();
+                assert_eq!(revocations.epoch(), RevocationEpoch(3));
+            });
+            drop(first);
+            second.join().unwrap();
+        });
+
+        assert_eq!(handoff, Some("admitted"));
+        assert_eq!(revocations.stable_epoch(), RevocationEpoch(4));
+        assert_eq!(
+            revocations.admit(initial, || panic!("stale admission")),
+            None::<()>
+        );
+        assert_eq!(
+            revocations.admit(revocations.stable_epoch(), || "current"),
+            Some("current")
+        );
+        revocations.evict(&HttpAuthEntries::new(1024), &[1]);
+        assert_eq!(revocations.stable_epoch(), RevocationEpoch(6));
     }
 }
 

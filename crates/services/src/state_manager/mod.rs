@@ -10,7 +10,10 @@ pub mod http;
 pub mod manager;
 pub mod push;
 
-use common::ipc::{PushNotification, ViewerStateChange};
+use common::{
+    cache::http_auth::RevocationEpoch,
+    ipc::{PushNotification, ViewerStateChange},
+};
 use email::push::PushSubscription;
 use jmap_proto::types::state::State;
 use std::{sync::Arc, time::Instant};
@@ -26,6 +29,8 @@ pub struct PushRegistration {
     last_request: Instant,
     pending: PushBatch,
     in_flight: Option<watch::Sender<Vec<u32>>>,
+    validated_epoch: RevocationEpoch,
+    restored_at: Option<RevocationEpoch>,
 }
 
 #[derive(Debug, Default)]
@@ -39,6 +44,7 @@ pub struct PushBatch {
 pub enum Event {
     Push {
         notification: PushNotification,
+        epoch: RevocationEpoch,
     },
     Update {
         account_id: u32,
@@ -50,7 +56,12 @@ pub enum Event {
     },
     AccessChanged {
         account_ids: Option<Vec<u32>>,
-        delivery_gate: watch::Sender<usize>,
+    },
+    Verification {
+        account_id: u32,
+        started: Instant,
+        subscription: Arc<PushSubscription>,
+        blocked: bool,
     },
     Reset,
 }
@@ -58,7 +69,7 @@ pub enum Event {
 #[derive(Debug)]
 pub enum DeliveryResult {
     Success,
-    Failure(PushBatch),
+    Failure { batch: PushBatch, blocked: bool },
     Gone,
 }
 
