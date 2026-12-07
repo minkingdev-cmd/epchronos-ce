@@ -10,7 +10,6 @@ use crate::{
     auth::{
         authenticate::{Authenticator, HttpAuthenticated, HttpHeaders},
         oauth::{
-            FormData,
             auth::OAuthApiHandler,
             authorize::{PROTECTED_RESOURCE_PATH, resource_metadata_url},
             logout::EndSessionHandler,
@@ -20,8 +19,6 @@ use crate::{
             token::TokenHandler,
         },
     },
-    form::FormHandler,
-    is_exchange_enabled,
     stream::InFlightStream,
 };
 use common::{
@@ -40,10 +37,7 @@ use common::{
 use compact_str::{CompactString, ToCompactString};
 use dav::{DavMethod, request::DavRequestHandler};
 #[cfg(feature = "exchange")]
-use exchange::{
-    ExchangeRequestHandler,
-    request::{AUTODISCOVER_CAPABILITY_HEADERS, AutodiscoverDocument},
-};
+use exchange::ExchangeRequestHandler;
 use groupware::DavResourceName;
 use http_proto::{
     DownloadResponse, HttpContext, HttpRequest, HttpResponse, HttpResponseBody, HttpSessionData,
@@ -66,7 +60,7 @@ use jmap::{
         auth::JmapAuthorization,
         event_source::EventSourceHandler,
         request::RequestHandler,
-        session::{SessionHandler, allowed_capabilities},
+        session::{SessionHandler, allowed_capabilities, new_session},
     },
     blob::{
         download::{BlobDownload, RangedContents},
@@ -74,14 +68,13 @@ use jmap::{
     },
     websocket::upgrade::WebSocketUpgrade,
 };
-use jmap_proto::request::{Request, capability::Session};
+use jmap_proto::request::Request;
 // SPDX-SnippetBegin
 // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
 // SPDX-License-Identifier: LicenseRef-SEL
 #[cfg(feature = "enterprise")]
 use scim::request::ScimRequestHandler;
 // SPDX-SnippetEnd
-use percent_encoding::percent_decode_str;
 use registry::schema::enums::Permission;
 use std::{str::FromStr, sync::Arc};
 use store::dispatch::lookup::KeyValue;
@@ -365,7 +358,7 @@ impl ParseHttp for Server {
                             .await
                             .map(|s| s.into_http_response())
                         } else {
-                            Ok(Session::new(
+                            Ok(new_session(
                                 &self.core.network.http.url_https,
                                 &self.core.jmap.capabilities,
                             )
@@ -389,7 +382,7 @@ impl ParseHttp for Server {
                             concat!(
                                 "1, 2, 3, access-control, extended-mkcol, calendar-access, ",
                                 "calendar-auto-schedule, calendar-no-timezone, calendar-availability, ",
-                                "inbox-availability, addressbook"
+                                "inbox-availability"
                             ),
                         )
                         .with_header(
@@ -410,8 +403,8 @@ impl ParseHttp for Server {
                         self.handle_dav_request(req, access_token, &session, resource, method)
                             .await
                     }
-                    (_, None) => HttpResponse::new(StatusCode::METHOD_NOT_ALLOWED),
                     (None, _) => HttpResponse::new(StatusCode::NOT_FOUND),
+                    (_, None) => HttpResponse::new(StatusCode::METHOD_NOT_ALLOWED),
                 };
 
                 return Ok(response);
@@ -426,11 +419,6 @@ impl ParseHttp for Server {
                     return Ok(HttpResponse::new(StatusCode::TEMPORARY_REDIRECT)
                         .with_no_cache()
                         .with_location(DavResourceName::Cal.base_path()));
-                }
-                ("carddav", _) => {
-                    return Ok(HttpResponse::new(StatusCode::TEMPORARY_REDIRECT)
-                        .with_no_cache()
-                        .with_location(DavResourceName::Card.base_path()));
                 }
                 ("oauth-authorization-server", &Method::GET) => {
                     // Limit anonymous requests
@@ -481,64 +469,14 @@ impl ParseHttp for Server {
                         };
                     }
                 }
-                ("mta-sts.txt", &Method::GET) => {
-                    // Limit anonymous requests
-                    self.is_http_anonymous_request_allowed(session.remote_ip)
-                        .await?;
-
-                    return if let Some(policy) = &self.core.smtp.session.mta_sts_policy {
-                        Ok(Resource::new("text/plain", policy.text.clone()).into_http_response())
-                    } else {
-                        Err(trc::ResourceEvent::NotFound.into_err())
-                    };
-                }
-                ("user-agent-configuration.json", &Method::GET) => {
-                    // Limit anonymous requests
-                    self.is_http_anonymous_request_allowed(session.remote_ip)
-                        .await?;
-                    return Ok(Resource::new(
-                        "application/json",
-                        self.get_pacc_for_domain(
-                            req.headers()
-                                .get(header::HOST)
-                                .and_then(|h| h.to_str().ok())
-                                .map(pacc_domain)
-                                .unwrap_or_default(),
-                        )
-                        .await?
-                        .into_bytes(),
-                    )
-                    .into_http_response()
-                    .with_sandbox_policy()
-                    .with_cors_unrestricted());
-                }
-                ("mail-v1.xml", &Method::GET) => {
-                    // Limit anonymous requests
-                    self.is_http_anonymous_request_allowed(session.remote_ip)
-                        .await?;
-
-                    return self
-                        .handle_autoconfig_request(req.uri().query())
-                        .await
-                        .map(|resource| resource.into_http_response().with_sandbox_policy());
-                }
-                ("autoconfig", &Method::GET)
-                    if path.next().unwrap_or_default() == "mail"
-                        && path.next().unwrap_or_default() == "config-v1.1.xml" =>
-                {
-                    // Limit anonymous requests
-                    self.is_http_anonymous_request_allowed(session.remote_ip)
-                        .await?;
-
-                    return self.handle_autoconfig_request(req.uri().query()).await.map(
-                        |resource| {
-                            resource
-                                .into_http_response()
-                                .with_sandbox_policy()
-                                .with_cors_unrestricted()
-                        },
-                    );
-                }
+                (
+                    "carddav"
+                    | "mta-sts.txt"
+                    | "user-agent-configuration.json"
+                    | "mail-v1.xml"
+                    | "autoconfig",
+                    _,
+                ) => {}
                 (_, &Method::OPTIONS) => {
                     return Ok(HttpResponse::new(StatusCode::NO_CONTENT).with_cors_unrestricted());
                 }
@@ -653,20 +591,7 @@ impl ParseHttp for Server {
                     }
                 });
             }
-            "mail" => {
-                if req.method() == Method::GET
-                    && path.next().unwrap_or_default() == "config-v1.1.xml"
-                {
-                    // Limit anonymous requests
-                    self.is_http_anonymous_request_allowed(session.remote_ip)
-                        .await?;
-
-                    return self
-                        .handle_autoconfig_request(req.uri().query())
-                        .await
-                        .map(|resource| resource.into_http_response().with_sandbox_policy());
-                }
-            }
+            "mail" | "form" => {}
             "calendar" => {
                 // Limit anonymous requests
                 self.is_http_anonymous_request_allowed(session.remote_ip)
@@ -700,92 +625,16 @@ impl ParseHttp for Server {
                         .with_no_store());
                 }
             }
+            segment if segment.eq_ignore_ascii_case("autodiscover") => {}
+            #[cfg(not(feature = "exchange"))]
             segment
-                if matches!(segment, "autodiscover" | "Autodiscover" | "AutoDiscover")
-                    || (is_exchange_enabled(&self.core)
-                        && segment.eq_ignore_ascii_case("autodiscover")) =>
-            {
-                let document_name = path.next().unwrap_or_default();
-                #[cfg(feature = "exchange")]
-                if self.core.exchange.enabled
-                    && let Some(document) = AutodiscoverDocument::parse(document_name)
-                    && document.is_routed(req.method())
-                {
-                    let challenge = AuthChallenge::exchange(req.authorization());
-                    let resource_metadata = (challenge != AuthChallenge::Basic).then(|| {
-                        resource_metadata_url(
-                            self,
-                            request_origin(&req, &session),
-                            req.uri().path(),
-                        )
-                    });
-                    let result = async {
-                        let (_in_flight, access_token) = if req.authorization().is_some() {
-                            let HttpAuthenticated {
-                                in_flight,
-                                access_token,
-                                ..
-                            } = self.authenticate_headers(&req, &session).await?;
-                            (in_flight, Some(access_token))
-                        } else {
-                            self.is_http_anonymous_request_allowed(session.remote_ip)
-                                .await?;
-                            (None, None)
-                        };
-                        self.handle_exchange_autodiscover(req, document, access_token, &session)
-                            .await
-                    }
-                    .await;
-                    return Ok(match result {
-                        Ok(response) => response,
-                        Err(err) => {
-                            let response = AUTODISCOVER_CAPABILITY_HEADERS.iter().fold(
-                                err.into_http_response(challenge, || {
-                                    resource_metadata.unwrap_or_default()
-                                }),
-                                |response, (name, value)| response.with_header(*name, *value),
-                            );
-                            trc::error!(err.span_id(session.session_id));
-                            response
-                        }
-                    });
-                }
-                if req.method() == Method::POST
-                    && document_name.eq_ignore_ascii_case("autodiscover.xml")
-                {
-                    // Limit anonymous requests
-                    self.is_http_anonymous_request_allowed(session.remote_ip)
-                        .await?;
-
-                    return self
-                        .handle_autodiscover_request(
-                            fetch_body(&mut req, 8192, session.session_id).await,
-                        )
-                        .await
-                        .map(|resource| resource.into_http_response().with_sandbox_policy());
-                } else if document_name.eq_ignore_ascii_case("autodiscover.json") {
-                    // Limit anonymous requests
-                    self.is_http_anonymous_request_allowed(session.remote_ip)
-                        .await?;
-
-                    let path_email = path
-                        .map(|segment| percent_decode_str(segment).decode_utf8_lossy().into_owned())
-                        .find(|segment| segment.contains('@'));
-
-                    return self
-                        .handle_autodiscover_v2_request(req.uri().query(), path_email.as_deref())
-                        .await
-                        .map(|result| {
-                            match result {
-                                Ok(resource) => resource.into_http_response(),
-                                Err(err) => HttpResponse::new(StatusCode::BAD_REQUEST)
-                                    .with_content_type("application/json; charset=utf-8")
-                                    .with_text_body(err),
-                            }
-                            .with_sandbox_policy()
-                        });
-                }
-            }
+                if hashify::set_ignore_case!(
+                    segment.as_bytes(),
+                    "ews",
+                    "microsoft-server-activesync",
+                    "mapi",
+                    "oab"
+                ) => {}
             "robots.txt" => {
                 // Limit anonymous requests
                 self.is_http_anonymous_request_allowed(session.remote_ip)
@@ -890,26 +739,6 @@ impl ParseHttp for Server {
                 }
             }
             // SPDX-SnippetEnd
-            "form" => {
-                if let Some(form) = &self.core.network.contact_form {
-                    match *req.method() {
-                        Method::POST => {
-                            self.is_http_anonymous_request_allowed(session.remote_ip)
-                                .await?;
-
-                            let form_data =
-                                FormData::from_request(&mut req, form.max_size, session.session_id)
-                                    .await?;
-
-                            return self.handle_contact_form(&session, form, form_data).await;
-                        }
-                        Method::OPTIONS => {
-                            return Ok(HttpResponse::new(StatusCode::NO_CONTENT));
-                        }
-                        _ => {}
-                    }
-                }
-            }
             "login" | "device" => {
                 return Ok(HttpResponse::new(StatusCode::OK)
                     .with_content_type("text/html; charset=utf-8")
@@ -1269,16 +1098,6 @@ impl SessionManager for HttpSessionManager {
             let _ = self.inner.ipc.push_tx.send(PushEvent::Stop).await;
         }
     }
-}
-
-const PACC_HOST_PREFIX: &str = "ua-auto-config.";
-
-fn pacc_domain(host: &str) -> &str {
-    let host = host.rsplit_once(':').map_or(host, |(host, _)| host);
-    host.get(..PACC_HOST_PREFIX.len())
-        .filter(|prefix| prefix.eq_ignore_ascii_case(PACC_HOST_PREFIX))
-        .and_then(|_| host.get(PACC_HOST_PREFIX.len()..))
-        .unwrap_or(host)
 }
 
 #[cfg(all(test, stalwart_tests))]

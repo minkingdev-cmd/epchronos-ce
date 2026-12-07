@@ -324,25 +324,28 @@ impl Default for DefaultPermissions {
                 }
                 permission => {
                     let name = permission.as_str();
-                    if name.starts_with("jmap")
-                        || name.starts_with("imap")
-                        || name.starts_with("pop3")
-                        || name.starts_with("calendar")
-                        || name.starts_with("email")
-                        || name.starts_with("dav")
-                        || name.starts_with("sieve")
+                    if name.starts_with("calendar")
+                        || name.starts_with("jmapCalendar")
+                        || name.starts_with("jmapParticipantIdentity")
+                        || name.starts_with("jmapPrincipal")
+                        || name.starts_with("jmapShareNotification")
+                        || name.starts_with("jmapCore")
+                        || name.starts_with("jmapPushSubscription")
+                        || name.starts_with("jmapBlob")
+                        || name.starts_with("jmapQuota")
+                        || name.starts_with("davCal")
+                        || name.starts_with("davPrincipal")
+                        || matches!(
+                            permission,
+                            Permission::DavSyncCollection | Permission::DavExpandProperty
+                        )
                     {
                         default.user.push(permission);
                         default.group.push(permission);
-                    } else if name.starts_with("sysMaskedEmail")
-                        || name.starts_with("sysArchivedItem")
+                    } else if name.starts_with("sysArchivedItem")
                         || name.starts_with("sysAccountSettings")
                         || name.starts_with("sysCalendarSettings")
                         || name.starts_with("sysPublicKey")
-                        || name.starts_with("sysMailRule")
-                        || name.starts_with("sysBlockedSender")
-                        || name.starts_with("sysSafeSender")
-                        || (name.starts_with("sysSpamTrainingSample") && !name.contains("Create"))
                     {
                         default.user.push(permission);
                         default.group.push(permission);
@@ -373,7 +376,10 @@ impl Default for DefaultPermissions {
                         default.tenant.push(permission);
                         // SPDX-SnippetEnd
                         default.superuser.push(permission);
-                    } else {
+                    } else if !["jmap", "imap", "pop3", "email", "dav", "sieve"]
+                        .iter()
+                        .any(|prefix| name.starts_with(prefix))
+                    {
                         default.superuser.push(permission);
                     }
                 }

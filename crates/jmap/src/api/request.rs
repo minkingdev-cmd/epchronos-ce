@@ -6,7 +6,7 @@
 
 use crate::{
     addressbook::{get::AddressBookGet, set::AddressBookSet},
-    api::auth::JmapAuthorization,
+    api::{auth::JmapAuthorization, session::is_calendar_capability},
     blob::{copy::BlobCopy, get::BlobOperations, upload::BlobUpload},
     calendar::{get::CalendarGet, set::CalendarSet},
     calendar_event::{
@@ -105,6 +105,16 @@ impl RequestHandler for Server {
         );
 
         for mut call in request.method_calls {
+            if call.name != MethodName::error() && !is_calendar_capability(call.name.capability()) {
+                response.push_error(
+                    call.id,
+                    JmapEvent::UnknownMethod
+                        .into_err()
+                        .details(call.name.as_str()),
+                );
+                continue;
+            }
+
             // Resolve result and id references
             if let Err(error) = response.resolve_references(&mut call.method) {
                 let method_error = error.clone();
