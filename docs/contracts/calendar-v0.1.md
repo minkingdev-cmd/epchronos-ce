@@ -7,9 +7,9 @@ EPChronos CE is a vendor-independent, open-source (AGPL) calendar service. A sep
 Decisions and open items (2026-12-07):
 - CE and any integrating product are separately built and deployed services. Sharing an identity model does not mean sharing executables, secrets or tokens, or unrestricted access across resources. CE never links proprietary code, and no integrating product accesses CE's database.
 - Prohibited mechanisms: privileged impersonation credentials, and disabling DPoP, downgrading DPoP-bound tokens to Bearer, or sharing DPoP keys.
-- Tenant model (section 3): **DECIDED, implementation pending.**
+- Tenant model (section 3): **IMPLEMENTED.**
 - Calendar scope (section 2): **PROPOSED.**
-- DPoP (section 2): **UNDER INVESTIGATION.**
+- DPoP (section 2): **IMPLEMENTED (F7), acceptance pending.**
 
 Sections 2 and 3 (authentication, DPoP, tenant) and every client-to-CE interaction are NOT frozen. The [verify] clauses stay unconfirmed until the M1 run.
 
@@ -23,17 +23,26 @@ Sections 2 and 3 (authentication, DPoP, tenant) and every client-to-CE interacti
 
 ## 2. Identity
 
-- Authentication: `Authorization: Bearer <access token>` (JWT issued by the configured OIDC provider). Opaque tokens are rejected.
+- Authentication: `Authorization: Bearer <access token>`, or `Authorization: DPoP <access token>` for DPoP-bound tokens (below), issued by the configured OIDC provider. The validation mode is operator configuration: local JWT validation (the EPChronos deployment profile, below), or token introspection or UserInfo, under which opaque tokens are accepted if the provider vouches for them.
 - CE verifies the token locally against the provider's JWKS: asymmetric signature (RS*/PS*/ES*/EdDSA; HS* rejected), `iss` equal to the single configured issuer, `exp` (60 s leeway), and `aud` containing one of the operator-configured accepted audiences (`acceptedAudiences`). **[native, configured]** `nbf` enforcement: **[verify]**.
 - Accepted tokens: access tokens of the configured issuer whose `aud` contains an accepted audience. A token whose `aud` lacks it is rejected with HTTP 401. `azp`/`client_id` is not used for authorization.
-- DPoP: **UNDER INVESTIGATION.** CE has no DPoP support today. If a client calls CE with DPoP-bound tokens, CE must verify RFC 9449 proofs itself. A DPoP-bound token is never accepted as plain Bearer.
+- DPoP (RFC 9449): CE is a DPoP resource server for external access tokens. **[CE-change]**
+  - A token carrying `cnf.jkt`, from the JWT claims or the introspection response, is DPoP-bound. It is accepted only as `Authorization: DPoP <token>` together with exactly one `DPoP` proof header. A bound token sent as `Bearer` is rejected with 401, and so is an unbound token sent with the `DPoP` scheme.
+  - Proof checks: `typ` is `dpop+jwt`; asymmetric `alg` only (ES256, ES384, RS256, PS256, EdDSA); the embedded `jwk` holds a public key only and verifies the signature; `htm` equals the request method; `htu` equals CE's configured public HTTPS URL plus the request path, without query or fragment; `ath` is the base64url SHA-256 of the access token; the RFC 7638 JWK thumbprint equals `cnf.jkt`.
+  - Time and replay: `iat` must fall within 120 s in the past and 10 s in the future. Each (`jkt`, `jti`) pair is accepted once. Proofs whose `iat` is earlier than CE's start time plus 10 s are rejected, so no proof made before a restart is accepted after it; clients should create proofs only for immediate use. CE issues no `DPoP-Nonce`.
+  - The proof is verified on every request, including WebSocket upgrade and EventSource open. Bound tokens are never served from the credential cache.
+  - Failures return 401 with `WWW-Authenticate: DPoP error="invalid_dpop_proof"`, or `error="invalid_token"` for a binding mismatch.
+  - Single-node P0: the replay set is process-local (section 14). At most 8192 live proofs are held per key within the window; any further proofs for that key are rejected until older ones expire.
+  - Opaque tokens can be DPoP-bound only under JWT or introspection validation. Under UserInfo-only validation, CE cannot see `cnf`: it rejects the `DPoP` scheme, and it relies on the provider rejecting a bound token presented as Bearer at its UserInfo endpoint (RFC 9449 §7.1).
+  - Browser clients: `DPoP` is an allowed CORS request header.
+  - A token whose `aud` contains both CE's and another resource's audience is not a valid EPChronos token. CE relies on the verified issuer configuration never issuing one and adds no rule of its own.
 - Scopes: **PROPOSED, not frozen.** CE keeps `unscopedTokens = Reject`, and blanket grants (`Interoperable`) are not accepted. Calendar API access requires an operator-configured calendar scope. The OAuth client is assigned it as an OPTIONAL scope, never a default scope, and the caller requests it explicitly. Scope only gates the calendar APIs; per-calendar authorization is always CE's ACL (section 4). A valid tenant binding grants no calendar permission.
 - Provider prerequisites (owned outside CE): a registered OAuth client and audience for the resource server, the calendar scope available as an optional scope on calling clients, and a tenant claim (section 3) present in tokens that reach CE.
 - Account mapping: one CE deployment trusts exactly one issuer. With `claimTenant` set (section 3), the local account for a token is `<claimUsername value>@<bound domain>`, where `claimUsername` names a stable claim such as the standard `sub` claim. Email and display-name claims are never used for mapping, so changing a user's email or username does not change their CE account. **[CE-change]**
 - Accounts are provisioned just-in-time on first valid token. The account's display name comes from the `name` claim.
 - Service identities: a normal CE account in the tenant, authenticated with a CE API key (`Bearer API_...`) whose permissions are restricted to calendar permissions. Global administrator credentials are never used for user operations. **[native]**
 
-## 3. Tenant context (DECIDED, implementation pending)
+## 3. Tenant context
 
 - OIDC directory optional field **`claimTenant`**: the name of a claim in a validated access token (example: `tenant`).
 - Domain optional field **`tenantBinding`**: a string, unique across domains. Only enabled domains match.
