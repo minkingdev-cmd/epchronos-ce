@@ -233,6 +233,24 @@ class Scheduling(Base):
         print("\nEmail/query ->", name, str(res)[:160])
         self.assertTrue(name == "error" or res.get("ids") == [], "attendee has Email objects: %s" % (res,))
 
+    def test_s6_external_attendee_queues_nothing(self):
+        """An EXTERNAL attendee (no local account) must not produce any outbound message: there is no SMTP, so the
+        registry outbound queue (x:QueuedMessage) must stay empty after JMAP and CalDAV scheduling. The organizer's
+        event is created normally. SKIPs if the queue object is not exposed (then nothing is observable)."""
+        ta, alice = self.party("alice")
+        name, res = reg("x:QueuedMessage/query", {}, raw=True)
+        if name != "x:QueuedMessage/query":
+            self.skipTest("outbound queue not observable: x:QueuedMessage/query -> %s %s" % (name, str(res)[:120]))
+        before = sorted(res.get("ids", []))
+        external = "someone@external-example.org"
+        for label, drv in self.DRIVERS:
+            with self.subTest(driver=label):
+                getattr(self, drv)(ta, alice.name, external)
+        time.sleep(QUIET)
+        name, res = reg("x:QueuedMessage/query", {}, raw=True)
+        self.assertEqual((name, sorted(res.get("ids", []))), ("x:QueuedMessage/query", before),
+                         "scheduling an external attendee queued outbound mail")
+
 
 if __name__ == "__main__":
     unittest.main()
