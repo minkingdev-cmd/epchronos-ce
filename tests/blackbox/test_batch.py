@@ -303,6 +303,8 @@ class Batch(unittest.TestCase):
                 counts["aborted-PARTIAL"] += 1
         print("\n14e commit-stage outcomes (30 iterations):", counts)
         self.assertEqual(counts["aborted-PARTIAL"], 0, counts)
+        if counts["aborted-clean"] == 0:
+            self.skipTest("commit-stage abort never exercised (coverage gap, not a pass): %s" % counts)
 
 if __name__ == "__main__":
     unittest.main()
