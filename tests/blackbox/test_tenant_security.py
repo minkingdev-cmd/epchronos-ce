@@ -140,7 +140,16 @@ def kc_create_realm_y(user_id, username="erin"):
         realm = json.load(f)
     realm["realm"] = REALM_Y
     realm["users"] = [u for u in realm["users"] if u["username"] == username]
-    realm["users"][0]["id"] = user_id
+    # Keycloak user ids are globally unique, so the same `sub` is produced by a hardcoded-claim mapper that
+    # replaces the standard sub mapper of the basic scope.
+    realm["users"][0].pop("id", None)
+    for sc in realm["clientScopes"]:
+        if sc["name"] == "basic":
+            sc["protocolMappers"] = [{"name": "sub", "protocol": "openid-connect",
+                                      "protocolMapper": "oidc-hardcoded-claim-mapper", "config": {
+                                          "claim.name": "sub", "claim.value": user_id, "jsonType.label": "String",
+                                          "access.token.claim": "true", "id.token.claim": "true",
+                                          "introspection.token.claim": "true", "userinfo.token.claim": "true"}}]
     realm["users"][0]["credentials"] = [{"type": "password", "value": secrets()["user_password"], "temporary": False}]
     r = requests.post(KC + "/admin/realms", headers=h, json=realm, timeout=120)
     assert r.status_code == 201, (r.status_code, r.text[:300])
@@ -361,23 +370,30 @@ class TenantSecurity(Base):
               '<d:getetag/></d:prop><c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT"/>'
               '</c:comp-filter></c:filter></c:calendar-query>')
 
-        def view(tok):
+        def view(tok, group_user):
             a = dav(tok, "REPORT", "/dav/cal/", headers={"Depth": "1", "Content-Type": "application/xml"}, data=pm)
-            b = dav(tok, "REPORT", "/dav/cal/%s/" % quote(gname + "@" + BOUND_DOMAIN),
-                    headers={"Depth": "1", "Content-Type": "application/xml"}, data=cq)
+            try:
+                path = lib.dav_calendar_path(tok, "groupcal", user=group_user)
+            except AssertionError:
+                return a, None   # the group's calendar is not even listed
+            b = dav(tok, "REPORT", path, headers={"Depth": "1", "Content-Type": "application/xml"}, data=cq)
             return a, b
-        a, b = view(te)
+        a, b = view(te, gname + "@" + BOUND_DOMAIN)
+        self.assertIsNotNone(b, "group calendar not listed for the member (control)")
         self.assertIn(gname, a.text, "member does not see the group calendar via principal-match (control): %d" % a.status_code)
-        self.assertIn(".ics", b.text, "member does not see the group event via calendar-query (control): %d" % b.status_code)
+        self.assertIn("<D:response>", b.text, "member does not see the group event via calendar-query (control): %d" % b.status_code)
         r = reg("x:Account/set", {"update": {gid: {"domainId": self.other_id}}}, raw=True)[1]
         if gid not in r.get("updated", {}):
             self.skipTest("the server refuses to move a group to another domain: %s" % r)
         reload_settings()
         te = token("erin")
-        a, b = view(te)
-        print("\nT6 after move: principal-match %d, calendar-query %d" % (a.status_code, b.status_code))
+        a, b = view(te, gname + "@" + OTHER_DOMAIN)
+        old = view(te, gname + "@" + BOUND_DOMAIN)[1]
+        print("\nT6 after move: principal-match %d, calendar-query new path %s, old path %s" % (
+            a.status_code, "not listed" if b is None else b.status_code, "not listed" if old is None else old.status_code))
         self.assertNotIn(gname, a.text, "principal-match still shows the moved group's calendar")
-        self.assertNotIn(".ics", b.text, "calendar-query still returns the moved group's events")
+        for resp in (b, old):
+            self.assertTrue(resp is None or "<D:response>" not in resp.text, "calendar-query still returns the moved group's events")
 
     def test_t7_open_websocket_and_eventsource_after_claim_tenant_enabled(self):
         """A WebSocket (and EventSource) opened before claimTenant is enabled by a user whose tenant has no bound

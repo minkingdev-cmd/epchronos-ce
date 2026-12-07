@@ -112,7 +112,7 @@ class Replace(unittest.TestCase):
         f = self.f
         before = f.snapshot()
         bad = f.candidate()
-        bad["start"] = "not-a-date"
+        bad["timeZone"] = "Nope/Zone"
         name, res = unit_set(self.tok, self.acct, {
             "ifInState": before["state"], AON: True,
             "create": {"c": bad}, "destroy": [f.id["D"]], "update": f.exclude(OCC[1])})
@@ -224,7 +224,7 @@ class Replace(unittest.TestCase):
             with self.subTest(label):
                 f = Fixture()
                 bad = f.candidate()
-                bad["start"] = "not-a-date"
+                bad["timeZone"] = "Nope/Zone"
                 good = event(uid(), "good", "2027-06-01T10:00:00", f.cal)
                 args = {"create": {"bad": bad, "good": good}, "destroy": [f.id["D"]], **extra}
                 if label != "omitted" and "no ifInState" not in label:
@@ -290,7 +290,7 @@ class Replace(unittest.TestCase):
         n0, _ = observe(ctl_uid)
         ctl = self._with_attendee(event(ctl_uid, "control", "2027-07-01T10:00:00", f.cal), org, att)
         name, res = unit_set(self.tok, self.acct, {"ifInState": state(self.tok, self.acct), AON: True,
-                                                    "create": {"c": ctl}})
+                                                    "sendSchedulingMessages": True, "create": {"c": ctl}})
         self.assertEqual((name, "c" in res.get("created", {})), ("CalendarEvent/set", True), res)
 
         def channels():
@@ -316,7 +316,7 @@ class Replace(unittest.TestCase):
             self._with_attendee(cand, org, att)
             before = f.snapshot()
             name, res = unit_set(self.tok, self.acct, {
-                "ifInState": before["state"], AON: True, "create": {"c": cand}, "destroy": ["does-not-exist"]})
+                "ifInState": before["state"], AON: True, "sendSchedulingMessages": True, "create": {"c": cand}, "destroy": ["does-not-exist"]})
             self.assertEqual(name, "CalendarEvent/set", res)
             self.assertEqual(res["notCreated"]["c"]["type"], NOT_APPLIED)
             self.assertFalse(hook.wait(1, 100), "alarm fired for an aborted unit: %r" % hook.bodies())

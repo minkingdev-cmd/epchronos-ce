@@ -249,11 +249,12 @@ def dav(tok, method, path, **kw):
     return requests.request(method, CE + path, headers=h, timeout=60, allow_redirects=False, **kw)
 
 
-def dav_calendar_path(tok, display_name):
-    """CalDAV collection href (with trailing slash) of the calendar whose displayName is display_name."""
+def dav_calendar_path(tok, display_name, user=None):
+    """CalDAV collection href (with trailing slash) of the calendar whose displayName is display_name
+    (in the CalDAV home of `user`, default: the token's own account)."""
     import re
     from urllib.parse import quote
-    user = quote(session(tok)["username"])
+    user = quote(user or session(tok)["username"])
     r = dav(tok, "PROPFIND", "/dav/cal/%s/" % user, headers={"Depth": "1", "Content-Type": "application/xml"},
             data='<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:displayname/></d:prop></d:propfind>')
     assert r.status_code == 207, (r.status_code, r.text[:300])
