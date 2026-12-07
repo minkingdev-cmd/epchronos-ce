@@ -232,6 +232,7 @@ impl Server {
             }
             token_scope => token_scope,
         };
+        self.assert_external_session_current(access_token)?;
         access_token
             .renew_session(inner, token_scope, remote_ip)
             .map(|token| token.with_revocation_epoch(epoch))
@@ -251,6 +252,7 @@ impl Server {
                 .map(Some);
         }
         let inner = self.access_token(access_token.account_id()).await?;
+        self.assert_external_session_current(access_token)?;
         if access_token.is_built_from(&inner) && !access_token.has_expired() {
             Ok(None)
         } else {
@@ -259,6 +261,17 @@ impl Server {
             access_token
                 .renew_session(inner, access_token.token_scope(), remote_ip)
                 .map(Some)
+        }
+    }
+
+    fn assert_external_session_current(&self, access_token: &AccessToken) -> trc::Result<()> {
+        if access_token.is_external_revocation_pending(&self.inner.cache.grant_revocations) {
+            Err(trc::AuthEvent::Failed
+                .into_err()
+                .account_id(access_token.account_id())
+                .details("External OAuth session requires reauthentication"))
+        } else {
+            Ok(())
         }
     }
 

@@ -82,6 +82,9 @@ impl Inner {
 pub struct CacheInvalidationBuilder {
     changes: AHashSet<CacheInvalidation>,
     revoke_oauth_grants: Vec<u32>,
+    domain_access_tokens: AHashSet<u32>,
+    #[cfg(not(feature = "enterprise"))]
+    group_access_tokens: AHashSet<u32>,
     // SPDX-SnippetBegin
     // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
     // SPDX-License-Identifier: LicenseRef-SEL
@@ -110,7 +113,7 @@ impl CacheInvalidationBuilder {
                 let tenant_changed = current.member_tenant_id != new.member_tenant_id;
                 // SPDX-SnippetEnd
                 #[cfg(not(feature = "enterprise"))]
-                let tenant_changed = false;
+                let tenant_changed = current.domain_id != new.domain_id;
                 let details_changed =
                     current.locale != new.locale || current.description != new.description;
                 let groups_changed = current.member_group_ids != new.member_group_ids;
@@ -166,7 +169,7 @@ impl CacheInvalidationBuilder {
                 let tenant_changed = current.member_tenant_id != new.member_tenant_id;
                 // SPDX-SnippetEnd
                 #[cfg(not(feature = "enterprise"))]
-                let tenant_changed = false;
+                let tenant_changed = current.domain_id != new.domain_id;
                 let details_changed =
                     current.locale != new.locale || current.description != new.description;
                 let aliases_changed = current.aliases != new.aliases;
@@ -188,6 +191,11 @@ impl CacheInvalidationBuilder {
                     self.invalidate(CacheInvalidation::AccessToken(id));
                 }
 
+                #[cfg(not(feature = "enterprise"))]
+                if tenant_changed {
+                    self.group_access_tokens.insert(id);
+                }
+
                 if was_renamed {
                     self.invalidate(CacheInvalidation::GroupwareResources(id));
                 }
@@ -206,7 +214,7 @@ impl CacheInvalidationBuilder {
                 let tenant_changed = current.member_tenant_id != new.member_tenant_id;
                 // SPDX-SnippetEnd
                 #[cfg(not(feature = "enterprise"))]
-                let tenant_changed = false;
+                let tenant_changed = current.domain_id != new.domain_id;
                 let aliases_changed = current.aliases != new.aliases;
 
                 if was_renamed
@@ -264,6 +272,10 @@ impl CacheInvalidationBuilder {
 
                 if (current.name != new.name) || (current.aliases != new.aliases) {
                     self.invalidate(CacheInvalidation::DomainNegative);
+                }
+
+                if current.tenant_binding != new.tenant_binding || current.enable != new.enable {
+                    self.domain_access_tokens.insert(id);
                 }
 
                 // SPDX-SnippetBegin
@@ -380,6 +392,7 @@ impl CacheInvalidationBuilder {
             ObjectInner::Domain(_) => {
                 self.invalidate(CacheInvalidation::Domain(id));
                 self.invalidate(CacheInvalidation::DomainLogo(id));
+                self.domain_access_tokens.insert(id);
             }
             ObjectInner::DkimSignature(object) => {
                 self.invalidate(CacheInvalidation::DkimSignature(
@@ -527,6 +540,38 @@ impl Server {
         }
         // SPDX-SnippetEnd
 
+        let affected_accounts = std::mem::take(&mut changes.domain_access_tokens)
+            .into_iter()
+            .map(|id| (Property::DomainId, id));
+        #[cfg(not(feature = "enterprise"))]
+        let affected_accounts = affected_accounts.chain(
+            std::mem::take(&mut changes.group_access_tokens)
+                .into_iter()
+                .map(|id| (Property::MemberGroupIds, id)),
+        );
+        for (property, id) in affected_accounts {
+            match self
+                .registry()
+                .query::<RoaringBitmap>(
+                    RegistryQuery::new(ObjectType::Account).equal(property, u64::from(id)),
+                )
+                .await
+            {
+                Ok(account_ids) => changes
+                    .changes
+                    .extend(account_ids.into_iter().map(CacheInvalidation::AccessToken)),
+                Err(err) => {
+                    // The registry change has committed; evict stale authorization even
+                    // if the index lookup cannot identify the affected accounts.
+                    self.invalidate_all_local_caches();
+                    self.cluster_broadcast(BroadcastEvent::CacheInvalidateAll)
+                        .await;
+                    return Err(err
+                        .id(u64::from(id))
+                        .details("Failed to resolve access-token invalidations"));
+                }
+            }
+        }
         let mut changes = changes.changes;
         if changes.is_empty() {
             return Ok(());
@@ -615,13 +660,17 @@ impl Server {
     }
     // SPDX-SnippetEnd
 
-    pub fn invalidate_all_local_caches(&self) {
-        self.invalidate_all_local_negative_caches();
+    pub(super) fn invalidate_local_auth_caches(&self) {
         self.inner.cache.access_tokens.clear();
         self.inner
             .cache
             .grant_revocations
             .clear(&self.inner.cache.http_auth);
+    }
+
+    pub fn invalidate_all_local_caches(&self) {
+        self.invalidate_all_local_negative_caches();
+        self.invalidate_local_auth_caches();
         self.inner.cache.domains.clear();
         self.inner.cache.domain_names.clear();
         self.inner.cache.emails.clear();

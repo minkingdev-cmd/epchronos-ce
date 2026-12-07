@@ -550,12 +550,12 @@ impl TokenScope {
     #[inline]
     pub const fn restricted_scopes(self) -> Option<OAuthScopes> {
         match self {
-            TokenScope::Grant { scopes, .. } | TokenScope::External { scopes }
+            TokenScope::Grant { scopes, .. } | TokenScope::External { scopes, .. }
                 if scopes.contains(OAuthScopes::FULL) =>
             {
                 None
             }
-            TokenScope::Grant { scopes, .. } | TokenScope::External { scopes } => Some(scopes),
+            TokenScope::Grant { scopes, .. } | TokenScope::External { scopes, .. } => Some(scopes),
         }
     }
 

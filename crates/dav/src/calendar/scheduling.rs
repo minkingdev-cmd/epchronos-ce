@@ -87,6 +87,8 @@ impl CalendarEventNotificationHandler for Server {
             .await?
             .into_owned_uri()?;
         let account_id = resource_.account_id;
+        #[cfg(not(feature = "enterprise"))]
+        assert_scheduling_tenant(self, access_token, account_id).await?;
         let resources = self
             .fetch_groupware_resources(
                 access_token.account_id(),
@@ -186,6 +188,8 @@ impl CalendarEventNotificationHandler for Server {
             .await?
             .into_owned_uri()?;
         let account_id = resource.account_id;
+        #[cfg(not(feature = "enterprise"))]
+        assert_scheduling_tenant(self, access_token, account_id).await?;
         let delete_path = resource
             .resource
             .filter(|r| !r.is_empty())
@@ -271,6 +275,8 @@ impl CalendarEventNotificationHandler for Server {
             .validate_uri(access_token, headers.uri)
             .await?
             .into_owned_uri()?;
+        #[cfg(not(feature = "enterprise"))]
+        assert_scheduling_tenant(self, access_token, resource.account_id).await?;
         if resource.resource.is_none_or(|r| r != "outbox") {
             return Err(DavError::Code(StatusCode::FORBIDDEN));
         }
@@ -402,19 +408,28 @@ impl CalendarEventNotificationHandler for Server {
                     .await
                     .caused_by(trc::location!())?
                     .and_then(|account| {
+                        let same_tenant = account.is_same_tenant(access_token);
+                        let can_query_accounts =
+                            access_token.has_permission(Permission::SysAccountQuery);
+                        #[cfg(not(feature = "enterprise"))]
+                        if !same_tenant
+                            && !can_query_accounts
+                            && !access_token.has_permission(Permission::Impersonate)
+                        {
+                            return None;
+                        }
                         if access_token.is_member(account_id) {
                             return Some((account, DefaultFreeBusy::Granted));
                         }
-                        let same_tenant = account.is_same_tenant(access_token);
-                        (same_tenant || access_token.has_permission(Permission::SysAccountQuery))
-                            .then(|| {
-                                (
-                                    account,
-                                    DefaultFreeBusy::of(
-                                        same_tenant && self.core.groupware.share_free_busy,
-                                    ),
-                                )
-                            })
+                        (same_tenant || can_query_accounts).then(|| {
+                            (
+                                account,
+                                DefaultFreeBusy::of(
+                                    (same_tenant || cfg!(not(feature = "enterprise")))
+                                        && self.core.groupware.share_free_busy,
+                                ),
+                            )
+                        })
                     }),
                 None => None,
             };
@@ -498,4 +513,22 @@ impl CalendarEventNotificationHandler for Server {
 
         Ok(HttpResponse::new(StatusCode::OK).with_xml_body(response.to_string()))
     }
+}
+
+#[cfg(not(feature = "enterprise"))]
+async fn assert_scheduling_tenant(
+    server: &Server,
+    access_token: &AccessToken,
+    account_id: u32,
+) -> crate::Result<()> {
+    if !access_token.has_permission(Permission::Impersonate)
+        && server
+            .try_account(account_id)
+            .await
+            .caused_by(trc::location!())?
+            .is_none_or(|account| !account.is_same_tenant(access_token))
+    {
+        return Err(DavError::Code(StatusCode::NOT_FOUND));
+    }
+    Ok(())
 }

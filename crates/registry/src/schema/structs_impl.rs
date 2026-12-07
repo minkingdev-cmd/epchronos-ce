@@ -34627,11 +34627,17 @@ impl ObjectImpl for Domain {
                 errors.push(ValidationError::required(Property::ReportAddressUri));
             }
         }
+        if self.tenant_binding.as_ref().is_some_and(String::is_empty) {
+            errors.push(ValidationError::required(Property::TenantBinding));
+        }
         errors.len() == neb
     }
 
     fn index<'x>(&'x self, i: &mut IndexBuilder<'x>) {
         i.unique(Property::Name, &self.name);
+        if let Some(value) = &self.tenant_binding {
+            i.unique(Property::TenantBinding, value);
+        }
         i.text(Property::Text, &self.name);
         for value in self.aliases.iter() {
             i.unique(Property::Aliases, value);
@@ -34701,7 +34707,10 @@ impl Pickle for Domain {
             bitmap |= 1 << 8;
         }
         // SPDX-SnippetEnd
-        let block = crate::pickle::begin_block(out, 16, 9, bitmap);
+        if self.tenant_binding.is_some() {
+            bitmap |= 1 << 9;
+        }
+        let block = crate::pickle::begin_block(out, 17, 10, bitmap);
         self.name.pickle(out);
         self.aliases.pickle(out);
         self.created_at.pickle(out);
@@ -34736,6 +34745,9 @@ impl Pickle for Domain {
         }
         self.sub_addressing.pickle(out);
         if let Some(value) = &self.report_address_uri {
+            value.pickle(out);
+        }
+        if let Some(value) = &self.tenant_binding {
             value.pickle(out);
         }
         crate::pickle::end_block(out, block);
@@ -34858,6 +34870,11 @@ impl Pickle for Domain {
         #[cfg(feature = "enterprise")]
         let field15: bool = if block.has(15) { block.flag(8) } else { false };
         // SPDX-SnippetEnd
+        let tenant_binding = if block.has(16) && block.flag(9) {
+            Some(Pickle::unpickle(stream)?)
+        } else {
+            None
+        };
         stream.close_block(block);
         Some(Self {
             name: field0,
@@ -34892,6 +34909,7 @@ impl Pickle for Domain {
             #[cfg(feature = "enterprise")]
             allow_scim_provisioning: field15,
             // SPDX-SnippetEnd
+            tenant_binding,
         })
     }
 }
@@ -34931,6 +34949,7 @@ impl Default for Domain {
             #[cfg(feature = "enterprise")]
             allow_scim_provisioning: false,
             // SPDX-SnippetEnd
+            tenant_binding: None,
         }
     }
 }
@@ -34941,7 +34960,7 @@ impl IntoValue for Domain {
     }
 
     fn into_value_with(self, opts: ValueOptions) -> JmapValue<'static> {
-        let mut map = jmap_tools::Map::with_capacity(18);
+        let mut map = jmap_tools::Map::with_capacity(19);
         map.insert_unchecked(Property::Name, self.name.into_value_with(opts));
         map.insert_unchecked(Property::Aliases, self.aliases.into_value_with(opts));
         map.insert_unchecked(Property::Enable, self.enable.into_value_with(opts));
@@ -35007,6 +35026,10 @@ impl IntoValue for Domain {
             self.allow_scim_provisioning.into_value_with(opts),
         );
         // SPDX-SnippetEnd
+        map.insert_unchecked(
+            Property::TenantBinding,
+            self.tenant_binding.into_value_with(opts),
+        );
         JmapValue::Object(map)
     }
 }
@@ -35065,6 +35088,7 @@ impl RegistryJsonPropertyPatch for Domain {
                 self.allow_scim_provisioning.patch(pointer, value)
             }
             // SPDX-SnippetEnd
+            Some(Property::TenantBinding) => self.tenant_binding.patch(pointer, value),
             Some(Property::Type) => Ok(MaybeUnpatched::Unpatched {
                 property: Property::Type,
                 value,
@@ -57076,6 +57100,9 @@ impl OidcDirectory {
         }
         let value = &self.introspection_client_secret;
         value.validate(errors);
+        if self.claim_tenant.as_ref().is_some_and(String::is_empty) {
+            errors.push(ValidationError::required(Property::ClaimTenant));
+        }
         errors.len() == neb
     }
 
@@ -57151,7 +57178,10 @@ impl Pickle for OidcDirectory {
             bitmap |= 1 << 9;
         }
         // SPDX-SnippetEnd
-        let block = crate::pickle::begin_block(out, 18, 10, bitmap);
+        if self.claim_tenant.is_some() {
+            bitmap |= 1 << 10;
+        }
+        let block = crate::pickle::begin_block(out, 19, 11, bitmap);
         self.description.pickle(out);
         self.issuer_url.pickle(out);
         self.claim_username.pickle(out);
@@ -57180,6 +57210,9 @@ impl Pickle for OidcDirectory {
         self.introspection_client_secret.pickle(out);
         self.introspection_auth_method.pickle(out);
         self.unscoped_tokens.pickle(out);
+        if let Some(value) = &self.claim_tenant {
+            value.pickle(out);
+        }
         crate::pickle::end_block(out, block);
     }
 
@@ -57285,6 +57318,11 @@ impl Pickle for OidcDirectory {
         #[cfg(feature = "enterprise")]
         let field17: bool = if block.has(17) { block.flag(9) } else { false };
         // SPDX-SnippetEnd
+        let claim_tenant = if block.has(18) && block.flag(10) {
+            Some(Pickle::unpickle(stream)?)
+        } else {
+            None
+        };
         stream.close_block(block);
         Some(Self {
             description: field0,
@@ -57315,6 +57353,7 @@ impl Pickle for OidcDirectory {
             #[cfg(feature = "enterprise")]
             trusted_provider: field17,
             // SPDX-SnippetEnd
+            claim_tenant,
         })
     }
 }
@@ -57350,6 +57389,7 @@ impl Default for OidcDirectory {
             #[cfg(feature = "enterprise")]
             trusted_provider: false,
             // SPDX-SnippetEnd
+            claim_tenant: None,
         }
     }
 }
@@ -57360,7 +57400,7 @@ impl IntoValue for OidcDirectory {
     }
 
     fn into_value_with(self, opts: ValueOptions) -> JmapValue<'static> {
-        let mut map = jmap_tools::Map::with_capacity(20);
+        let mut map = jmap_tools::Map::with_capacity(21);
         map.insert_unchecked(
             Property::Description,
             self.description.into_value_with(opts),
@@ -57437,6 +57477,10 @@ impl IntoValue for OidcDirectory {
             self.trusted_provider.into_value_with(opts),
         );
         // SPDX-SnippetEnd
+        map.insert_unchecked(
+            Property::ClaimTenant,
+            self.claim_tenant.into_value_with(opts),
+        );
         JmapValue::Object(map)
     }
 }
@@ -57500,6 +57544,7 @@ impl RegistryJsonPropertyPatch for OidcDirectory {
             #[cfg(feature = "enterprise")]
             Some(Property::TrustedProvider) => self.trusted_provider.patch(pointer, value),
             // SPDX-SnippetEnd
+            Some(Property::ClaimTenant) => self.claim_tenant.patch(pointer, value),
             Some(Property::Type) => Ok(MaybeUnpatched::Unpatched {
                 property: Property::Type,
                 value,
@@ -83179,7 +83224,10 @@ impl Pickle for UserAccount {
         if self.time_zone.is_some() {
             bitmap |= 1 << 3;
         }
-        let block = crate::pickle::begin_block(out, 15, 4, bitmap);
+        if self.oidc_issuer.is_some() {
+            bitmap |= 1 << 4;
+        }
+        let block = crate::pickle::begin_block(out, 16, 5, bitmap);
         self.name.pickle(out);
         self.domain_id.pickle(out);
         self.credentials.pickle(out);
@@ -83213,6 +83261,9 @@ impl Pickle for UserAccount {
             value.pickle(out);
         }
         self.encryption_at_rest.pickle(out);
+        if let Some(issuer) = &self.oidc_issuer {
+            issuer.pickle(out);
+        }
         crate::pickle::end_block(out, block);
     }
 
@@ -83319,6 +83370,11 @@ impl Pickle for UserAccount {
         } else {
             Default::default()
         };
+        let oidc_issuer = if block.has(15) && block.flag(4) {
+            Some(Pickle::unpickle(stream)?)
+        } else {
+            None
+        };
         stream.close_block(block);
         Some(Self {
             name: field0,
@@ -83346,6 +83402,7 @@ impl Pickle for UserAccount {
             locale: field12,
             time_zone: field13,
             encryption_at_rest: field14,
+            oidc_issuer,
         })
     }
 }
@@ -83378,6 +83435,7 @@ impl Default for UserAccount {
             locale: Locale::EnUS,
             time_zone: Default::default(),
             encryption_at_rest: Default::default(),
+            oidc_issuer: None,
         }
     }
 }

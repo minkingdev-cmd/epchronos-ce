@@ -19,7 +19,7 @@ use crate::{
 use compact_str::CompactString;
 use directory::{
     Credentials, Directory, Recipient,
-    backend::oidc::{ExternalToken, TokenAccess, TokenContext},
+    backend::oidc::{ExternalToken, TenantBinding, TokenAccess, TokenContext},
     core::secret::{SecretVerificationResult, verify_mfa_secret_hash, verify_secret_hash},
 };
 use encodify::base64::URL_SAFE_NO_PAD;
@@ -49,8 +49,19 @@ pub struct Username {
 }
 
 impl Server {
+    pub fn assert_authentication_core_current(&self) -> trc::Result<()> {
+        if Arc::ptr_eq(&self.core, &self.inner.shared_core.load()) {
+            Ok(())
+        } else {
+            Err(trc::AuthEvent::Failed
+                .into_err()
+                .details("Authentication configuration was reloaded"))
+        }
+    }
+
     pub async fn authenticate(&self, req: &AuthRequest) -> trc::Result<Authenticated> {
         let epoch = self.inner.cache.grant_revocations.epoch();
+        self.assert_authentication_core_current()?;
         let result = match &req.credentials {
             Credentials::Basic {
                 username,
@@ -70,6 +81,7 @@ impl Server {
         };
 
         match result.and_then(|authenticated| {
+            self.assert_authentication_core_current()?;
             authenticated
                 .access_token
                 .assert_has_permission(Permission::Authenticate)
@@ -263,7 +275,7 @@ impl Server {
             self.assert_account_directory(&directory_account.email, directory)
                 .await?;
             is_alias_login = directory_account.email != auth_as_address;
-            self.build_directory_token(directory_account, req.remote_ip)
+            self.build_directory_token(directory_account, None, req.remote_ip, false)
                 .await
         } else if let Some(account_id) =
             self.account_id_from_parts(auth_as_local, domain.id).await?
@@ -418,19 +430,28 @@ impl Server {
         {
             match self.authenticate_external_token(directory, token).await {
                 Ok(external) => {
+                    self.assert_authentication_core_current()?;
                     self.assert_account_directory(&external.account.email, directory)
                         .await?;
-                    let token_scope = match external.access {
-                        TokenAccess::Unrestricted => None,
-                        TokenAccess::Scoped(scopes) => Some(TokenScope::External {
-                            scopes: OAuthScopes::from_external(scopes),
-                        }),
+                    let scopes = match external.access {
+                        TokenAccess::Unrestricted => OAuthScopes::FULL,
+                        TokenAccess::Scoped(scopes) => OAuthScopes::from_external(scopes),
                     };
                     let expires_in = external.expires_at.map(|exp| exp.saturating_sub(now()));
                     let account_name = CompactString::from(external.account.email.as_str());
                     let access_token = self
-                        .build_directory_token(external.account, req.remote_ip)
+                        .build_directory_token(
+                            external.account,
+                            external.tenant_binding.as_ref(),
+                            req.remote_ip,
+                            true,
+                        )
                         .await?;
+                    // An in-flight login must not repopulate the cache under an old binding.
+                    if let Some(binding) = &external.tenant_binding {
+                        self.assert_oidc_tenant_binding(binding, &account_name)
+                            .await?;
+                    }
                     trc::event!(
                         Auth(trc::AuthEvent::Success),
                         AccountName = account_name,
@@ -439,7 +460,8 @@ impl Server {
                         Details = "Authenticated with external OAuth token",
                     );
                     return Ok(Authenticated {
-                        access_token: access_token.with_token_scope(token_scope),
+                        access_token: access_token
+                            .with_token_scope(Some(TokenScope::External { scopes })),
                         expires_in,
                     });
                 }
@@ -474,6 +496,7 @@ impl Server {
             .authenticate_token(
                 token,
                 &TokenContext {
+                    registry: self.registry(),
                     is_resource: &|audience| {
                         let audience = audience.strip_suffix('/').unwrap_or(audience);
                         resources
@@ -645,9 +668,7 @@ impl Server {
             }
 
             if authenticated {
-                let token = self
-                    .access_token_from_account(account_id, structs::Account::User(account))
-                    .await?;
+                let token = self.access_token(account_id).await?;
 
                 AccessToken::new_scoped(token, credential_id, remote_ip)
                     .add_context(|ctx| ctx.span_id(span_id))
@@ -694,10 +715,15 @@ impl Server {
     async fn build_directory_token(
         &self,
         account: directory::Account,
+        tenant_binding: Option<&TenantBinding>,
         remote_ip: IpAddr,
+        external_oidc: bool,
     ) -> trc::Result<AccessToken> {
-        let account = self.synchronize_account(account).await?;
-        self.access_token_from_account(account.id, account.account)
+        let account = self
+            .synchronize_directory_account(account, tenant_binding, external_oidc)
+            .await?;
+        // Read registry authorization under the cache guard, not from the login snapshot.
+        self.access_token(account.id)
             .await
             .and_then(|token| AccessToken::new(token, remote_ip))
     }

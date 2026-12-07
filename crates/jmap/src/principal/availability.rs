@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
+#[cfg(not(feature = "enterprise"))]
+use super::get::can_query_other_tenants;
 use crate::{
     calendar_event::{
         CalendarSyntheticId,
@@ -69,12 +71,20 @@ impl PrincipalGetAvailability for Server {
         access_token: &AccessToken,
     ) -> trc::Result<GetAvailabilityResponse> {
         let account_id = request.account_id.document_id();
+        #[cfg(not(feature = "enterprise"))]
+        let can_query_accounts = can_query_other_tenants(access_token);
+        #[cfg(feature = "enterprise")]
+        let can_query_accounts = access_token.has_permission(Permission::SysAccountQuery);
         if !access_token.has_account_access(account_id)
             || self
                 .try_account(account_id)
                 .await
                 .caused_by(trc::location!())?
-                .is_none()
+                .is_none_or(|account| {
+                    cfg!(not(feature = "enterprise"))
+                        && !can_query_accounts
+                        && !account.is_same_tenant(access_token)
+                })
         {
             return Err(trc::JmapEvent::AccountNotFound
                 .into_err()
@@ -124,10 +134,7 @@ impl PrincipalGetAvailability for Server {
             .try_account(principal_id)
             .await
             .caused_by(trc::location!())?
-            .filter(|account| {
-                account.is_same_tenant(access_token)
-                    || access_token.has_permission(Permission::SysAccountQuery)
-            })
+            .filter(|account| can_query_accounts || account.is_same_tenant(access_token))
         else {
             return Err(trc::JmapEvent::ObjectNotFound
                 .into_err()
@@ -174,6 +181,17 @@ impl PrincipalGetAvailability for Server {
             .transpose()?;
 
         for account_id in principal.all_ids_by_collection(Collection::Calendar) {
+            #[cfg(not(feature = "enterprise"))]
+            if account_id != principal_id
+                && !can_query_accounts
+                && self
+                    .try_account(account_id)
+                    .await
+                    .caused_by(trc::location!())?
+                    .is_none_or(|account| !account.is_same_tenant(access_token))
+            {
+                continue;
+            }
             let resources = self
                 .fetch_groupware_resources(
                     access_token.account_id(),

@@ -80,7 +80,7 @@ impl WebSocketHandler for Server {
         let mut received = Vec::new();
         let mut change_types: Bitmap<DataType> = Bitmap::new();
 
-        loop {
+        'connection: loop {
             tokio::select! {
                 event = tokio::time::timeout(next_event, stream.next()) => {
                     match event {
@@ -107,13 +107,10 @@ impl WebSocketHandler for Server {
                                                     }),
                                                 _ => server.refresh_access_token(&access_token, session.remote_ip).await,
                                             };
-                                            let renewal = match renewal {
-                                                Ok(renewed) => {
-                                                    if let Some(renewed) = renewed {
-                                                        access_token = renewed;
-                                                    }
-                                                    Ok(())
-                                                }
+                                            let renewal = match renewal.and_then(|renewed| {
+                                                update_push_token(&mut access_token, renewed, allowed_types)
+                                            }) {
+                                                Ok(()) => Ok(()),
                                                 Err(err) if matches!(err.as_ref(), trc::EventType::Auth(_) | trc::EventType::Security(_)) => {
                                                     trc::event!(
                                                         Jmap(JmapEvent::WebsocketStop),
@@ -312,38 +309,30 @@ impl WebSocketHandler for Server {
                 let elapsed = last_changes_sent.elapsed();
                 if elapsed >= throttle {
                     if !self.is_access_token_current(&access_token) {
-                        match self
+                        if let Err(err) = self
+                            .inner
+                            .build_server()
                             .refresh_access_token(&access_token, session.remote_ip)
                             .await
+                            .and_then(|renewed| {
+                                update_push_token(&mut access_token, renewed, allowed_types)
+                            })
                         {
-                            Ok(Some(renewed)) => access_token = renewed,
-                            Ok(None) => {}
-                            Err(err)
-                                if matches!(
-                                    err.as_ref(),
-                                    trc::EventType::Auth(_) | trc::EventType::Security(_)
-                                ) =>
-                            {
-                                trc::event!(
-                                    Jmap(JmapEvent::WebsocketStop),
-                                    SpanId = session.session_id,
-                                    Reason = "Authorization revoked"
-                                );
-                                let _ = stream
-                                    .close(Some(CloseFrame {
-                                        code: CloseCode::Policy,
-                                        reason: "Authorization revoked".into(),
-                                    }))
-                                    .await;
-                                break;
-                            }
-                            Err(err) => {
-                                trc::error!(err.span_id(session.session_id));
-                            }
+                            trc::error!(err.span_id(session.session_id));
+                            let _ = stream
+                                .close(Some(CloseFrame {
+                                    code: CloseCode::Policy,
+                                    reason: "Push authorization could not be renewed".into(),
+                                }))
+                                .await;
+                            break;
                         }
                     }
                     for push in notifications_into_push_objects(std::mem::take(&mut notifications))
                     {
+                        if !self.is_access_token_current(&access_token) {
+                            break 'connection;
+                        }
                         let payload = WebSocketPushObject {
                             push,
                             push_state: None,
@@ -379,4 +368,22 @@ impl WebSocketHandler for Server {
             }
         }
     }
+}
+
+fn update_push_token(
+    access_token: &mut AccessToken,
+    renewed: Option<AccessToken>,
+    allowed_types: Bitmap<DataType>,
+) -> trc::Result<()> {
+    if let Some(renewed) = renewed {
+        let mut renewed_types = Bitmap::all();
+        renewed.restrict_data_types(&mut renewed_types);
+        if renewed_types != allowed_types || !renewed.member_ids().eq(access_token.member_ids()) {
+            return Err(trc::SecurityEvent::Unauthorized
+                .into_err()
+                .details("WebSocket push authorization changed"));
+        }
+        *access_token = renewed;
+    }
+    Ok(())
 }

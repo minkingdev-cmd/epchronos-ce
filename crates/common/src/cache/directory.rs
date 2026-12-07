@@ -6,12 +6,13 @@
 
 use crate::{Server, auth::DomainCache, cache::invalidate::CacheInvalidationBuilder};
 use compact_str::CompactString;
+use directory::backend::oidc::TenantBinding;
 use registry::{
     schema::{
         prelude::{Object, ObjectInner, ObjectType},
         structs::{
-            Account, Credential, EmailAlias, GroupAccount, PasswordCredential, Roles, UserAccount,
-            UserRoles,
+            Account, Credential, Domain, EmailAlias, GroupAccount, PasswordCredential, Roles,
+            UserAccount, UserRoles,
         },
     },
     types::{datetime::UTCDateTime, id::ObjectId, list::List},
@@ -37,21 +38,48 @@ impl Server {
         &self,
         account: directory::Account,
     ) -> trc::Result<AccountWithId> {
-        Box::pin(self.sync_account(account)).await
+        self.synchronize_directory_account(account, None, false)
+            .await
+    }
+
+    pub(crate) async fn synchronize_directory_account(
+        &self,
+        account: directory::Account,
+        tenant_binding: Option<&TenantBinding>,
+        external_oidc: bool,
+    ) -> trc::Result<AccountWithId> {
+        Box::pin(self.sync_account(account, tenant_binding, external_oidc)).await
     }
 
     pub async fn synchronize_group(&self, group: directory::Group) -> trc::Result<u32> {
-        Box::pin(self.sync_group(group)).await
+        Box::pin(self.sync_group(group, None)).await
     }
 
-    async fn sync_account(&self, account: directory::Account) -> trc::Result<AccountWithId> {
+    async fn sync_account(
+        &self,
+        account: directory::Account,
+        tenant_binding: Option<&TenantBinding>,
+        external_oidc: bool,
+    ) -> trc::Result<AccountWithId> {
         let (local, domain) = self.validate_address(&account.email).await?;
-
-        match self
+        let account_id = self
             .account_id_from_parts(local, domain.id)
             .await
-            .caused_by(trc::location!())?
-        {
+            .caused_by(trc::location!())?;
+
+        // Recheck the binding against the primary domain after resolving address aliases.
+        let primary_only = tenant_binding.is_some();
+        if let Some(binding) = tenant_binding {
+            if binding.domain_id.id().document_id() != domain.id {
+                return Err(trc::AuthEvent::Failed
+                    .into_err()
+                    .details("OIDC tenant binding does not match the resolved domain"));
+            }
+            self.assert_oidc_tenant_binding(binding, &account.email)
+                .await?;
+        }
+
+        match account_id {
             Some(account_id) => {
                 let current_account = self
                     .registry()
@@ -65,6 +93,31 @@ impl Server {
                             .ctx(trc::Key::AccountName, account.email.clone())
                             .ctx(trc::Key::AccountId, account_id)
                     })?;
+                if primary_only
+                    && !matches!(
+                        &current_account.inner,
+                        ObjectInner::Account(current)
+                            if matches!(current.as_ref(), Account::User(user)
+                                if user.name == local && user.domain_id.document_id() == domain.id)
+                    )
+                {
+                    return Err(trc::AuthEvent::Failed
+                        .into_err()
+                        .details("OIDC identity does not match a primary user account"));
+                }
+                // An unstamped account cannot establish ownership on first use.
+                if let Some(binding) = tenant_binding
+                    && !matches!(
+                        &current_account.inner,
+                        ObjectInner::Account(current)
+                            if matches!(current.as_ref(), Account::User(user)
+                                if user.oidc_issuer.as_deref() == Some(binding.issuer.as_str()))
+                    )
+                {
+                    return Err(trc::AuthEvent::Failed
+                        .into_err()
+                        .details("OIDC issuer does not own the user account"));
+                }
                 // SPDX-SnippetBegin
                 // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
                 // SPDX-License-Identifier: LicenseRef-SEL
@@ -131,10 +184,13 @@ impl Server {
                     let mut member_group_ids = Vec::with_capacity(groups.len());
                     for email in groups {
                         member_group_ids.push(
-                            self.synchronize_group(directory::Group {
-                                email,
-                                ..Default::default()
-                            })
+                            self.sync_group(
+                                directory::Group {
+                                    email,
+                                    ..Default::default()
+                                },
+                                primary_only.then_some(domain.id),
+                            )
                             .await
                             .caused_by(trc::location!())?
                             .into(),
@@ -170,6 +226,9 @@ impl Server {
                         updated_account.member_group_ids = member_group_ids.into();
                     }
                     let updated_account = Object::from(Account::User(updated_account));
+                    if external_oidc {
+                        self.assert_authentication_core_current()?;
+                    }
                     match self
                         .registry()
                         .write(RegistryWrite::update(
@@ -244,10 +303,13 @@ impl Server {
                 let mut member_group_ids = Vec::new();
                 for email in account.groups.unwrap_or_default() {
                     member_group_ids.push(
-                        self.synchronize_group(directory::Group {
-                            email,
-                            ..Default::default()
-                        })
+                        self.sync_group(
+                            directory::Group {
+                                email,
+                                ..Default::default()
+                            },
+                            primary_only.then_some(domain.id),
+                        )
                         .await
                         .caused_by(trc::location!())?
                         .into(),
@@ -260,6 +322,7 @@ impl Server {
                     created_at: UTCDateTime::now(),
                     description: account.description,
                     member_group_ids: member_group_ids.into(),
+                    oidc_issuer: tenant_binding.map(|binding| binding.issuer.clone()),
                     // SPDX-SnippetBegin
                     // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
                     // SPDX-License-Identifier: LicenseRef-SEL
@@ -277,6 +340,9 @@ impl Server {
                     ..Default::default()
                 }));
 
+                if external_oidc {
+                    self.assert_authentication_core_current()?;
+                }
                 match self
                     .registry()
                     .write(RegistryWrite::insert(&account))
@@ -305,14 +371,65 @@ impl Server {
         }
     }
 
-    async fn sync_group(&self, group: directory::Group) -> trc::Result<u32> {
+    pub(crate) async fn assert_oidc_tenant_binding(
+        &self,
+        binding: &TenantBinding,
+        email: &str,
+    ) -> trc::Result<()> {
+        let primary_domain = self
+            .registry()
+            .get_fresh(binding.domain_id)
+            .await
+            .caused_by(trc::location!())?
+            .map(Domain::from);
+        if primary_domain.is_some_and(|primary| {
+            primary.enable
+                && primary.tenant_binding.as_deref() == Some(binding.value.as_str())
+                && email
+                    .rsplit_once('@')
+                    .is_some_and(|(_, name)| name == primary.name)
+        }) {
+            Ok(())
+        } else {
+            Err(trc::AuthEvent::Failed
+                .into_err()
+                .details("OIDC tenant binding does not match an enabled primary domain"))
+        }
+    }
+
+    async fn sync_group(
+        &self,
+        group: directory::Group,
+        primary_domain_id: Option<u32>,
+    ) -> trc::Result<u32> {
         let (local, domain) = self.validate_address(&group.email).await?;
+        if primary_domain_id.is_some_and(|id| id != domain.id) {
+            return Err(trc::AuthEvent::Failed
+                .into_err()
+                .details("OIDC group does not match the tenant domain"));
+        }
 
         match self
             .account_id_from_parts(local, domain.id)
             .await
             .caused_by(trc::location!())?
         {
+            Some(account_id) if primary_domain_id.is_some() => {
+                let current = self
+                    .registry()
+                    .object::<Account>(account_id.into())
+                    .await
+                    .caused_by(trc::location!())?;
+                if matches!(current, Some(Account::Group(group))
+                    if group.name == local && group.domain_id.document_id() == domain.id)
+                {
+                    Ok(account_id)
+                } else {
+                    Err(trc::AuthEvent::Failed
+                        .into_err()
+                        .details("OIDC group does not match a primary group account"))
+                }
+            }
             Some(account_id) if group.description.is_none() && group.email_aliases.is_empty() => {
                 match self
                     .try_account(account_id)

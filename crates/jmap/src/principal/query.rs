@@ -6,7 +6,10 @@
 
 use crate::{
     api::query::QueryResponseBuilder,
-    principal::{PrincipalRef, directory_query, get::PrincipalGet},
+    principal::{
+        PrincipalRef, directory_query,
+        get::{PrincipalGet, query_visible_mailing_lists, scope_account_query},
+    },
 };
 use common::{
     Server,
@@ -61,6 +64,13 @@ impl PrincipalQuery for Server {
                 .details("The administrator has disabled directory queries."));
         }
 
+        let account_query = || {
+            scope_account_query(
+                directory_query(ObjectType::Account, access_token),
+                access_token,
+            )
+        };
+        let list_query = || directory_query(ObjectType::MailingList, access_token);
         let list_mailing_lists = self.core.groupware.list_mailing_lists;
         let needs_all_ids = request.filter.is_empty()
             || request.filter.iter().any(|cond| {
@@ -72,7 +82,7 @@ impl PrincipalQuery for Server {
         let principal_ids = if needs_all_ids {
             Some(
                 self.registry()
-                    .query::<RoaringBitmap>(directory_query(ObjectType::Account, access_token))
+                    .query::<RoaringBitmap>(account_query())
                     .await
                     .caused_by(trc::location!())?,
             )
@@ -81,8 +91,7 @@ impl PrincipalQuery for Server {
         };
         let all_list_ids = if list_mailing_lists && needs_all_ids {
             Some(
-                self.registry()
-                    .query::<RoaringBitmap>(directory_query(ObjectType::MailingList, access_token))
+                query_visible_mailing_lists(self, access_token, list_query(), None)
                     .await
                     .caused_by(trc::location!())?,
             )
@@ -146,14 +155,14 @@ impl PrincipalQuery for Server {
                             } else {
                                 RoaringBitmap::new()
                             };
-                            let candidates = self
-                                .registry()
-                                .query::<RoaringBitmap>(
-                                    directory_query(ObjectType::MailingList, access_token)
-                                        .text(Property::Text, text.as_str()),
-                                )
-                                .await
-                                .caused_by(trc::location!())?;
+                            let candidates = query_visible_mailing_lists(
+                                self,
+                                access_token,
+                                list_query().text(Property::Text, text.as_str()),
+                                None,
+                            )
+                            .await
+                            .caused_by(trc::location!())?;
                             for list_id in candidates {
                                 if !ids.contains(list_id)
                                     && list_matches_text(self, list_id, &text).await?
@@ -174,10 +183,7 @@ impl PrincipalQuery for Server {
                         };
                         ids |= self
                             .registry()
-                            .query::<RoaringBitmap>(
-                                directory_query(ObjectType::Account, access_token)
-                                    .text(Property::Text, text),
-                            )
+                            .query::<RoaringBitmap>(account_query().text(Property::Text, text))
                             .await
                             .caused_by(trc::location!())?;
                         filters.push(SearchFilter::is_in_set(ids));
@@ -208,10 +214,7 @@ impl PrincipalQuery for Server {
 
                         filters.push(SearchFilter::is_in_set(
                             self.registry()
-                                .query::<RoaringBitmap>(
-                                    directory_query(ObjectType::Account, access_token)
-                                        .equal(property, value),
-                                )
+                                .query::<RoaringBitmap>(account_query().equal(property, value))
                                 .await
                                 .caused_by(trc::location!())?,
                         ));
@@ -222,11 +225,7 @@ impl PrincipalQuery for Server {
                                 SearchFilter::is_in_set(all_list_ids.clone())
                             }
                             (PrincipalType::Group, None) => SearchFilter::is_in_set(
-                                self.registry()
-                                    .query::<RoaringBitmap>(directory_query(
-                                        ObjectType::MailingList,
-                                        access_token,
-                                    ))
+                                query_visible_mailing_lists(self, access_token, list_query(), None)
                                     .await
                                     .caused_by(trc::location!())?,
                             ),

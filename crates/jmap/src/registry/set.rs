@@ -72,6 +72,7 @@ use services::task_manager::tasks::rebuild_shares::RevokeAccountGrants;
 use std::borrow::Cow;
 use store::{
     registry::{
+        RegistryQuery,
         bootstrap::Bootstrap,
         write::{RegistryWrite, RegistryWriteResult},
     },
@@ -400,10 +401,40 @@ async fn registry_object_set(
                 validate_symmetric_key(key, modification.as_symmetric_key()).await?
             }
             ObjectInner::Domain(domain) => {
+                let old_domain = modification.as_domain();
+                if let Some((id, old)) = old_domain
+                    && old.tenant_binding != domain.tenant_binding
+                {
+                    let reason = if old.tenant_binding.is_some() {
+                        Some("An existing tenant binding cannot be changed or removed")
+                    } else if !server
+                        .registry()
+                        .query::<Vec<Id>>(
+                            RegistryQuery::new(ObjectType::Account)
+                                .equal(Property::DomainId, id.id())
+                                .with_limit(1),
+                        )
+                        .await?
+                        .is_empty()
+                    {
+                        Some("A tenant binding cannot be added to a domain with accounts")
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = reason {
+                        set.failed(
+                            modification,
+                            SetError::invalid_properties()
+                                .with_property(Property::TenantBinding)
+                                .with_description(reason),
+                        );
+                        continue 'outer;
+                    }
+                }
                 validate_domain(
                     &set,
                     domain,
-                    modification.as_domain(),
+                    old_domain.map(|(_, domain)| domain),
                     outbound_policy,
                     &mut tasks,
                 )
@@ -1230,11 +1261,11 @@ impl Modification {
         }
     }
 
-    fn as_domain(&self) -> Option<&Domain> {
+    fn as_domain(&self) -> Option<(Id, &Domain)> {
         match self {
             Modification::Create { .. } => None,
-            Modification::Update { object, .. } => match &object.inner {
-                ObjectInner::Domain(domain) => Some(domain),
+            Modification::Update { id, object } => match &object.inner {
+                ObjectInner::Domain(domain) => Some((*id, domain)),
                 _ => None,
             },
         }

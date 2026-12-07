@@ -298,6 +298,32 @@ pub enum ShareValidationError {
     Unavailable,
 }
 
+pub(crate) async fn validate_calendar_grantees<G: AclGrantLookup + Sync + ?Sized>(
+    server: &Server,
+    access_token: &AccessToken,
+    owner_id: u32,
+    grants: &[AclGrant],
+    _current: &G,
+) -> Result<(), ShareValidationError> {
+    #[cfg(feature = "enterprise")]
+    return server
+        .acl_validate(access_token, owner_id, grants, _current)
+        .await;
+
+    #[cfg(not(feature = "enterprise"))]
+    match server
+        .invalid_calendar_grantee(access_token, owner_id, grants)
+        .await
+    {
+        Ok(Some(id)) => Err(ShareValidationError::InvalidAccountId(Id::from(id))),
+        Ok(None) => Ok(()),
+        Err(err) => {
+            trc::error!(err.caused_by(trc::location!()));
+            Err(ShareValidationError::Unavailable)
+        }
+    }
+}
+
 impl JmapAcl for Server {
     #[cfg_attr(not(feature = "enterprise"), allow(unused_variables))]
     async fn acl_validate<G: AclGrantLookup + Sync + ?Sized>(

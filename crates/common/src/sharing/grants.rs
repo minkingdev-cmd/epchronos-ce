@@ -4,7 +4,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
+#[cfg(not(feature = "enterprise"))]
+use crate::{Server, auth::AccessToken};
 use jmap_proto::object::{JmapRight, calendar::CalendarRight};
+#[cfg(not(feature = "enterprise"))]
+use registry::schema::enums::Permission;
 use rkyv::vec::ArchivedVec;
 use types::{
     acl::{Acl, AclGrant, ArchivedAclGrant},
@@ -69,6 +73,43 @@ impl<G: AclGrantLookup + ?Sized> ShareUpdate<'_, G> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(not(feature = "enterprise"))]
+impl Server {
+    pub async fn invalid_calendar_grantee(
+        &self,
+        access_token: &AccessToken,
+        owner_id: u32,
+        grants: &[AclGrant],
+    ) -> trc::Result<Option<u32>> {
+        let Some(first) = grants.first() else {
+            return Ok(None);
+        };
+        let owner_domain = if access_token.is_account_id(owner_id) {
+            access_token.domain_id()
+        } else {
+            self.try_account(owner_id)
+                .await?
+                .and_then(|owner| owner.domain_id())
+        };
+        let Some(owner_domain) = owner_domain.filter(|domain| {
+            access_token.domain_id() == Some(*domain)
+                || access_token.has_permission(Permission::Impersonate)
+        }) else {
+            return Ok(Some(first.account_id));
+        };
+        for grant in grants {
+            if self
+                .try_account(grant.account_id)
+                .await?
+                .is_none_or(|grantee| grantee.domain_id() != Some(owner_domain))
+            {
+                return Ok(Some(grant.account_id));
+            }
+        }
+        Ok(None)
     }
 }
 

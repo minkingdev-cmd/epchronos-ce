@@ -3086,6 +3086,8 @@ pub struct Domain {
     #[serde(rename = "allowScimProvisioning")]
     pub allow_scim_provisioning: bool,
     // SPDX-SnippetEnd
+    #[serde(rename = "tenantBinding")]
+    pub tenant_binding: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -5055,6 +5057,8 @@ pub struct OidcDirectory {
     #[serde(rename = "trustedProvider")]
     pub trusted_provider: bool,
     // SPDX-SnippetEnd
+    #[serde(rename = "claimTenant")]
+    pub claim_tenant: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -7365,6 +7369,8 @@ pub struct UserAccount {
     pub time_zone: Option<TimeZone>,
     #[serde(rename = "encryptionAtRest")]
     pub encryption_at_rest: EncryptionAtRest,
+    #[serde(skip)]
+    pub oidc_issuer: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

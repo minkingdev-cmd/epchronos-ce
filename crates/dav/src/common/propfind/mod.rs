@@ -171,7 +171,12 @@ impl PropFindRequestHandler for Server {
                     .await
                 }
                 Collection::Principal => {
-                    if !access_token.is_member(account_id)
+                    let can_bypass_tenant = if cfg!(feature = "enterprise") {
+                        access_token.is_member(account_id)
+                    } else {
+                        access_token.has_permission(Permission::Impersonate)
+                    };
+                    if !can_bypass_tenant
                         && !access_token.has_permission(Permission::SysAccountQuery)
                         && self
                             .try_account(account_id)

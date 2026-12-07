@@ -197,6 +197,8 @@ const _: () = assert!(size_of::<Option<TokenScope>>() <= 16);
 pub struct AccessTokenInner {
     pub(crate) account_id: u32,
     pub(crate) obj_size: u32,
+    #[cfg(not(feature = "enterprise"))]
+    pub(crate) domain_id: Option<u32>,
     // SPDX-SnippetBegin
     // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
     // SPDX-License-Identifier: LicenseRef-SEL
@@ -428,8 +430,9 @@ impl AccountCache {
 
     #[cfg(not(feature = "enterprise"))]
     #[inline]
-    pub fn is_same_tenant(&self, _access_token: &AccessToken) -> bool {
-        true
+    pub fn is_same_tenant(&self, access_token: &AccessToken) -> bool {
+        self.domain_id()
+            .is_some_and(|domain_id| access_token.domain_id() == Some(domain_id))
     }
 }
 

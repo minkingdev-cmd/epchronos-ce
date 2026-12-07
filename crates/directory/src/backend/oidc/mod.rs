@@ -8,13 +8,14 @@ use crate::Account;
 use ahash::AHashMap;
 use jsonwebtoken::{DecodingKey, Validation};
 use parking_lot::RwLock;
-use registry::schema::enums::OidcUnscopedTokenPolicy;
+use registry::{schema::enums::OidcUnscopedTokenPolicy, types::id::ObjectId};
 use serde::{Deserialize, Serialize};
 use std::{
     fmt,
     sync::Arc,
     time::{Duration, Instant},
 };
+use store::RegistryStore;
 use utils::{
     HttpLimitResponse,
     outbound::{OutboundClient, OutboundPolicy},
@@ -56,6 +57,7 @@ pub fn openid_configuration_url(issuer: &str) -> String {
 pub struct OidcConfig {
     pub issuer_url: String,
     pub claim_username: String,
+    pub claim_tenant: Option<String>,
     pub claim_name: Option<String>,
     pub claim_groups: Option<String>,
     pub username_domain: Option<String>,
@@ -264,14 +266,22 @@ impl ExternalScopes {
 }
 
 pub struct TokenContext<'x> {
+    pub registry: &'x RegistryStore,
     pub is_resource: &'x (dyn Fn(&str) -> bool + Sync),
     pub is_first_party: &'x (dyn Fn(&str) -> bool + Sync),
 }
 
 pub struct ExternalToken {
     pub account: Account,
+    pub tenant_binding: Option<TenantBinding>,
     pub access: TokenAccess,
     pub expires_at: Option<u64>,
+}
+
+pub struct TenantBinding {
+    pub domain_id: ObjectId,
+    pub value: String,
+    pub issuer: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

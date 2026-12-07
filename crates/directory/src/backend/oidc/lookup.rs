@@ -8,16 +8,19 @@ use crate::{
     Account, Credentials,
     backend::oidc::{
         CLAIMS_MAX_SIZE, ERROR_MAX_SIZE, ExternalScopes, ExternalToken, IntrospectionAuth,
-        OidcError, OpaqueValidation, OpenIdDirectory, TokenAccess, TokenContext, read_body,
+        OidcError, OpaqueValidation, OpenIdDirectory, TenantBinding, TokenAccess, TokenContext,
+        read_body,
     },
 };
 use jsonwebtoken::{Algorithm, Header, decode, decode_header, errors::ErrorKind};
-use registry::schema::enums::OidcUnscopedTokenPolicy;
+use registry::schema::{enums::OidcUnscopedTokenPolicy, structs::Domain};
 use reqwest::{
     Method, StatusCode,
     header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE},
 };
 use serde_json::Value;
+use std::borrow::Cow;
+use store::RegistryStore;
 use trc::AuthEvent;
 use utils::HttpLimitResponse;
 
@@ -107,7 +110,7 @@ impl OpenIdDirectory {
         }
         drop(keys);
 
-        let Some(mut claims) = claims else {
+        let Some(claims) = claims else {
             return Err(match last_err {
                 Some(err)
                     if matches!(
@@ -131,40 +134,8 @@ impl OpenIdDirectory {
         let access = self.token_access(client_claim(&claims)?, token_scopes(&claims), ctx)?;
         let expires_at = claims.get("exp").and_then(Value::as_u64);
 
-        let username = self.resolve_username(&claims);
-        let missing_username = is_claim_missing(&claims, Some(&self.config.claim_username));
-        if (username.is_err()
-            || missing_username
-            || is_claim_missing(&claims, self.config.claim_name.as_deref())
-            || is_claim_missing(&claims, self.config.claim_groups.as_deref()))
-            && let Some(endpoint) = self.discovery.document.userinfo_endpoint.as_deref()
-        {
-            match self.fetch_userinfo(endpoint, token).await {
-                Ok(Value::Object(userinfo)) => {
-                    if let Value::Object(base) = &mut claims {
-                        for (key, value) in userinfo {
-                            if base.get(&key).is_none_or(Value::is_null) {
-                                base.insert(key, value);
-                            }
-                        }
-                    }
-                }
-                Ok(_) => {}
-                Err(err) if username.is_err() => return Err(err),
-                Err(_) => {}
-            }
-        }
-
-        let username = match username {
-            Ok(username) if !missing_username => username,
-            _ => self.resolve_username(&claims)?,
-        };
-
-        Ok(ExternalToken {
-            account: self.build_account(username, &claims),
-            access,
-            expires_at,
-        })
+        self.build_token(claims, access, expires_at, ctx, Some(token))
+            .await
     }
 
     async fn authenticate_opaque(
@@ -188,12 +159,7 @@ impl OpenIdDirectory {
                         OidcError::Config("The IdP metadata has no userinfo_endpoint".to_string())
                     })?;
                 let claims = self.fetch_userinfo(endpoint, token).await?;
-                let username = self.resolve_username(&claims)?;
-                Ok(ExternalToken {
-                    account: self.build_account(username, &claims),
-                    access,
-                    expires_at: None,
-                })
+                self.build_token(claims, access, None, ctx, None).await
             }
             OpaqueValidation::Introspection(auth) => self.introspect(token, auth, ctx).await,
         }
@@ -261,7 +227,8 @@ impl OpenIdDirectory {
                 "Introspected token is not an access token".to_string(),
             ));
         }
-        if let Some(issuer) = claims.get("iss").and_then(Value::as_str)
+        if self.config.claim_tenant.is_none()
+            && let Some(issuer) = claims.get("iss").and_then(Value::as_str)
             && !self.accepts_issuer(issuer)
         {
             return Err(OidcError::TokenValidation(format!(
@@ -271,12 +238,82 @@ impl OpenIdDirectory {
 
         self.check_audience(&claims, ctx)?;
         let access = self.token_access(client_claim(&claims)?, token_scopes(&claims), ctx)?;
-        let username = self.resolve_username(&claims)?;
+        let expires_at = claims.get("exp").and_then(Value::as_u64);
+        self.build_token(claims, access, expires_at, ctx, None)
+            .await
+    }
 
+    async fn build_token(
+        &self,
+        mut claims: Value,
+        access: TokenAccess,
+        expires_at: Option<u64>,
+        ctx: &TokenContext<'_>,
+        jwt: Option<&str>,
+    ) -> Result<ExternalToken, OidcError> {
+        // Bind the identity before supplementing JWT profile claims with UserInfo.
+        let (username, tenant, missing_username) =
+            if let Some(claim) = self.config.claim_tenant.as_deref() {
+                let issuer = match claims.get("iss") {
+                    Some(Value::String(issuer)) if self.accepts_issuer(issuer) => issuer.clone(),
+                    None if jwt.is_none() => self.discovery.document.issuer.clone(),
+                    _ => return Err(OidcError::TokenValidation("Invalid token issuer".into())),
+                };
+                let (username, domain, binding) = resolve_tenant_identity(
+                    &claims,
+                    &self.config.claim_username,
+                    claim,
+                    ctx.registry,
+                    issuer,
+                )
+                .await?;
+                (Ok(username), Some((domain, binding)), false)
+            } else {
+                (
+                    self.resolve_username(&claims),
+                    None,
+                    is_claim_missing(&claims, Some(&self.config.claim_username)),
+                )
+            };
+        let username = if let Some(token) = jwt
+            && (username.is_err()
+                || missing_username
+                || is_claim_missing(&claims, self.config.claim_name.as_deref())
+                || is_claim_missing(&claims, self.config.claim_groups.as_deref()))
+            && let Some(endpoint) = self.discovery.document.userinfo_endpoint.as_deref()
+        {
+            match self.fetch_userinfo(endpoint, token).await {
+                Ok(Value::Object(userinfo)) => {
+                    if let Value::Object(base) = &mut claims {
+                        for (key, value) in userinfo {
+                            if base.get(&key).is_none_or(Value::is_null) {
+                                base.insert(key, value);
+                            }
+                        }
+                    }
+                }
+                Err(err) if username.is_err() => return Err(err),
+                _ => {}
+            }
+            match username {
+                Ok(username) if !missing_username => username,
+                _ => self.resolve_username(&claims)?,
+            }
+        } else {
+            username?
+        };
+        let (account, tenant_binding) = match tenant {
+            Some((domain, binding)) => (
+                self.build_tenant_account(username, &domain, &claims)?,
+                Some(binding),
+            ),
+            None => (self.build_unbound_account(username, &claims), None),
+        };
         Ok(ExternalToken {
-            account: self.build_account(username, &claims),
+            account,
+            tenant_binding,
             access,
-            expires_at: claims.get("exp").and_then(Value::as_u64),
+            expires_at,
         })
     }
 
@@ -373,26 +410,51 @@ impl OpenIdDirectory {
             .map_err(|e| OidcError::Config(format!("UserInfo JSON parse error: {e}")))
     }
 
-    fn build_account(&self, email: String, claims: &Value) -> Account {
+    fn claim_groups(&self, claims: &Value) -> Option<Vec<String>> {
+        self.config
+            .claim_groups
+            .as_ref()
+            .and_then(|groups_claim| claims.get(groups_claim))
+            .and_then(extract_string_list)
+    }
+
+    fn build_tenant_account(
+        &self,
+        email: String,
+        domain: &str,
+        claims: &Value,
+    ) -> Result<Account, OidcError> {
+        let groups = self
+            .claim_groups(claims)
+            .map(|groups| {
+                groups
+                    .into_iter()
+                    .map(|group| qualify_tenant_group(group, domain))
+                    .collect()
+            })
+            .transpose()?;
+        Ok(self.build_account(email, groups, claims))
+    }
+
+    fn build_unbound_account(&self, email: String, claims: &Value) -> Account {
+        let groups = self.claim_groups(claims).map(|groups| {
+            groups
+                .into_iter()
+                .map(|group| match &self.config.username_domain {
+                    Some(domain) if !group.contains('@') => format!("{group}@{domain}"),
+                    _ => group,
+                })
+                .collect()
+        });
+        self.build_account(email, groups, claims)
+    }
+
+    fn build_account(&self, email: String, groups: Option<Vec<String>>, claims: &Value) -> Account {
         Account {
             email,
             email_aliases: Vec::new(),
             secret: None,
-            groups: self
-                .config
-                .claim_groups
-                .as_ref()
-                .and_then(|groups_claim| claims.get(groups_claim))
-                .and_then(extract_string_list)
-                .map(|groups| {
-                    groups
-                        .into_iter()
-                        .map(|group| match &self.config.username_domain {
-                            Some(domain) if !group.contains('@') => format!("{group}@{domain}"),
-                            _ => group,
-                        })
-                        .collect()
-                }),
+            groups,
             description: self
                 .config
                 .claim_name
@@ -427,6 +489,65 @@ impl OpenIdDirectory {
         Err(OidcError::AuthorizationFailed(
             "Could not determine a valid email address for account".to_string(),
         ))
+    }
+}
+
+async fn resolve_tenant_identity(
+    claims: &Value,
+    username_claim: &str,
+    tenant_claim: &str,
+    registry: &RegistryStore,
+    issuer: String,
+) -> Result<(String, String, TenantBinding), OidcError> {
+    let local_part = claims
+        .get(username_claim)
+        .and_then(Value::as_str)
+        .filter(|local| !local.is_empty() && !local.contains('@'))
+        .ok_or_else(|| {
+            OidcError::AuthorizationFailed("Missing or invalid username claim".to_string())
+        })?;
+    let binding = match claims.get(tenant_claim) {
+        Some(Value::String(value)) if !value.is_empty() => Some(Cow::Borrowed(value.as_str())),
+        Some(Value::Number(value)) => value.as_u64().map(|n| Cow::Owned(n.to_string())),
+        _ => None,
+    }
+    .ok_or_else(|| OidcError::AuthorizationFailed("Missing or invalid tenant claim".to_string()))?;
+
+    let no_domain = || {
+        OidcError::AuthorizationFailed("Tenant claim does not match an enabled domain".to_string())
+    };
+    let id = registry
+        .domain_id_by_tenant_binding(&binding)
+        .await
+        .map_err(|err| OidcError::Config(err.to_string()))?
+        .ok_or_else(no_domain)?;
+    let domain = registry
+        .get_fresh(id)
+        .await
+        .map_err(|err| OidcError::Config(err.to_string()))?
+        .map(Domain::from)
+        .filter(|domain| {
+            domain.enable && domain.tenant_binding.as_deref() == Some(binding.as_ref())
+        })
+        .ok_or_else(no_domain)?;
+    Ok((
+        format!("{local_part}@{}", domain.name),
+        domain.name,
+        TenantBinding {
+            domain_id: id,
+            value: binding.into_owned(),
+            issuer,
+        },
+    ))
+}
+
+fn qualify_tenant_group(group: String, domain: &str) -> Result<String, OidcError> {
+    if group.contains('@') {
+        Err(OidcError::AuthorizationFailed(
+            "Group claim contains a qualified name".to_string(),
+        ))
+    } else {
+        Ok(format!("{group}@{domain}"))
     }
 }
 
@@ -534,6 +655,327 @@ fn extract_string_list(value: &Value) -> Option<Vec<String>> {
 
 fn is_claim_missing(claims: &Value, claim: Option<&str>) -> bool {
     claim.is_some_and(|claim| claims.get(claim).is_none_or(Value::is_null))
+}
+
+#[cfg(test)]
+mod tenant_identity_tests {
+    use super::{
+        OidcError, OpaqueValidation, OpenIdDirectory, TokenAccess, TokenContext,
+        qualify_tenant_group, resolve_tenant_identity,
+    };
+    use crate::backend::oidc::{
+        DiscoveryDocument, JwksState, KeySet, OidcConfig, OidcDiscovery, jwks::FetchedKeys,
+    };
+    use parking_lot::RwLock;
+    use registry::{
+        schema::{
+            enums::OidcUnscopedTokenPolicy,
+            prelude::{Object, ObjectType},
+            structs::{DkimManagement, Domain},
+        },
+        types::{datetime::UTCDateTime, id::ObjectId},
+    };
+    use serde_json::{Value, json};
+    use std::time::Duration;
+    use store::{
+        RegistryStore,
+        registry::write::{RegistryWrite, RegistryWriteResult},
+    };
+    use utils::outbound::{OutboundClient, OutboundPolicy, Redirects};
+
+    async fn test_registry(case: &str) -> RegistryStore {
+        RegistryStore::init(
+            std::env::temp_dir().join(format!("oidc-{case}-test-{}.json", std::process::id())),
+            false,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn validated_claims_use_the_same_binding_for_jwt_and_opaque_tokens() {
+        let registry = test_registry("token-sources").await;
+        let domain = Domain {
+            name: "tenant-a.example".into(),
+            tenant_binding: Some("1001".into()),
+            created_at: UTCDateTime::now(),
+            dkim_management: DkimManagement::Manual,
+            ..Default::default()
+        };
+        let RegistryWriteResult::Success(id) = registry
+            .write(RegistryWrite::insert(&Object::from(domain)))
+            .await
+            .unwrap()
+        else {
+            panic!("could not create test domain");
+        };
+        let ctx = TokenContext {
+            registry: &registry,
+            is_resource: &|_| false,
+            is_first_party: &|_| false,
+        };
+        let mut directory = OpenIdDirectory {
+            config: OidcConfig {
+                issuer_url: "https://idp.example".into(),
+                claim_username: "sub".into(),
+                claim_tenant: Some("tenant".into()),
+                claim_name: None,
+                claim_groups: Some("groups".into()),
+                username_domain: Some("elsewhere.example".into()),
+                allow_invalid_certs: false,
+                outbound_policy: OutboundPolicy::Trusted,
+                accepted_audiences: Box::new([]),
+                opaque_validation: OpaqueValidation::Reject,
+                unscoped_tokens: OidcUnscopedTokenPolicy::Reject,
+                skip_audience_validation: false,
+                allow_id_token_claims: false,
+                lenient_issuer_match: false,
+            },
+            discovery: OidcDiscovery {
+                document: serde_json::from_value::<DiscoveryDocument>(json!({
+                    "issuer": "https://idp.example",
+                    "jwks_uri": "https://idp.example/keys",
+                    "token_endpoint": "https://idp.example/token",
+                    "authorization_endpoint": "https://idp.example/authorize"
+                }))
+                .unwrap(),
+                metadata_url: String::new(),
+                conformance: Default::default(),
+                web_document: Default::default(),
+            },
+            issuers: Box::new(["https://idp.example".into()]),
+            http: OutboundClient::new(
+                reqwest::Client::builder(),
+                OutboundPolicy::Trusted,
+                Redirects::None,
+            ),
+            jwks: RwLock::new(JwksState::new(FetchedKeys {
+                keys: KeySet {
+                    keys: Default::default(),
+                },
+                max_age: Duration::ZERO,
+            })),
+            jwks_refresh: Default::default(),
+        };
+
+        let access = TokenAccess::Unrestricted;
+        let claims = json!({
+            "sub": "subject",
+            "tenant": 1001,
+            "groups": ["group"],
+            "email": "other@elsewhere.example"
+        });
+        for jwt in [Some("validated-jwt"), None] {
+            let mut claims = claims.clone();
+            if jwt.is_some() {
+                claims["iss"] = json!("https://idp.example");
+            }
+            let token = directory
+                .build_token(claims.clone(), access, None, &ctx, jwt)
+                .await
+                .unwrap();
+            assert_eq!(token.account.email, "subject@tenant-a.example");
+            assert_eq!(token.account.groups.unwrap(), ["group@tenant-a.example"]);
+            let binding = token.tenant_binding.unwrap();
+            assert_eq!(binding.domain_id, ObjectId::new(ObjectType::Domain, id));
+            assert_eq!(binding.value, "1001");
+            assert_eq!(binding.issuer, "https://idp.example");
+
+            for mut claims in [
+                json!({"sub": "subject", "tenant": "wrong", "email": "other@elsewhere.example"}),
+                json!({"sub": "subject", "email": "other@elsewhere.example"}),
+                json!({"tenant": 1001, "email": "other@elsewhere.example"}),
+            ] {
+                if jwt.is_some() {
+                    claims["iss"] = json!("https://idp.example");
+                }
+                assert!(matches!(
+                    directory.build_token(claims, access, None, &ctx, jwt).await,
+                    Err(OidcError::AuthorizationFailed(_))
+                ));
+            }
+            claims["iss"] = json!("https://other-idp.example");
+            assert!(matches!(
+                directory.build_token(claims, access, None, &ctx, jwt).await,
+                Err(OidcError::TokenValidation(_))
+            ));
+        }
+
+        directory.config.claim_tenant = None;
+        for claims in [
+            json!({"email": "other@elsewhere.example"}),
+            json!({"email": "other@elsewhere.example", "iss": "https://other-idp.example"}),
+            json!({"email": "other@elsewhere.example", "iss": null}),
+        ] {
+            let token = directory
+                .build_token(claims, access, None, &ctx, None)
+                .await
+                .unwrap();
+            assert_eq!(token.account.email, "other@elsewhere.example");
+            assert!(token.tenant_binding.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn resolves_registered_bindings_and_tracks_domain_changes() {
+        let registry = test_registry("lifecycle").await;
+        let domain = Domain {
+            name: "tenant-a.example".into(),
+            tenant_binding: Some("t-1001".into()),
+            created_at: UTCDateTime::now(),
+            dkim_management: DkimManagement::Manual,
+            ..Default::default()
+        };
+        let resolve = async |value: Value| {
+            resolve_tenant_identity(
+                &json!({"sub": "subject", "tenant": value, "email": "other@elsewhere.example"}),
+                "sub",
+                "tenant",
+                &registry,
+                "https://idp.example".into(),
+            )
+            .await
+        };
+        assert!(matches!(
+            resolve(json!("t-1001")).await,
+            Err(OidcError::AuthorizationFailed(_))
+        ));
+
+        let RegistryWriteResult::Success(id) = registry
+            .write(RegistryWrite::insert(&Object::from(domain.clone())))
+            .await
+            .unwrap()
+        else {
+            panic!("could not create test domain");
+        };
+        let object_id = ObjectId::new(ObjectType::Domain, id);
+        let (account, name, binding) = resolve(json!("t-1001")).await.unwrap();
+        assert_eq!(account, "subject@tenant-a.example");
+        assert_eq!(name, "tenant-a.example");
+        assert_eq!(binding.domain_id, object_id);
+        assert_eq!(binding.value, "t-1001");
+        assert!(matches!(
+            resolve(json!("T-1001")).await,
+            Err(OidcError::AuthorizationFailed(_))
+        ));
+        assert_eq!(
+            qualify_tenant_group("group".into(), &name).unwrap(),
+            "group@tenant-a.example"
+        );
+        assert!(qualify_tenant_group("group@elsewhere.example".into(), &name).is_err());
+
+        let mut domain = domain;
+        let old = registry.get(object_id).await.unwrap().unwrap();
+        domain.tenant_binding = Some("1001".into());
+        assert_eq!(
+            registry
+                .write(RegistryWrite::update(
+                    id,
+                    &Object::from(domain.clone()),
+                    &old
+                ))
+                .await
+                .unwrap(),
+            RegistryWriteResult::Success(id)
+        );
+        for value in [json!(1001), json!("1001")] {
+            let (account, _, binding) = resolve(value).await.unwrap();
+            assert_eq!(account, "subject@tenant-a.example");
+            assert_eq!(binding.value, "1001");
+        }
+        for value in [json!("01001"), json!("t-1001"), json!("unknown")] {
+            assert!(matches!(
+                resolve(value).await,
+                Err(OidcError::AuthorizationFailed(_))
+            ));
+        }
+
+        let old = registry.get(object_id).await.unwrap().unwrap();
+        domain.enable = false;
+        assert_eq!(
+            registry
+                .write(RegistryWrite::update(id, &Object::from(domain), &old))
+                .await
+                .unwrap(),
+            RegistryWriteResult::Success(id)
+        );
+        assert!(matches!(
+            resolve(json!(1001)).await,
+            Err(OidcError::AuthorizationFailed(_))
+        ));
+        assert_eq!(
+            registry
+                .write(RegistryWrite::delete(object_id))
+                .await
+                .unwrap(),
+            RegistryWriteResult::Success(id)
+        );
+        assert!(matches!(
+            resolve(json!(1001)).await,
+            Err(OidcError::AuthorizationFailed(_))
+        ));
+        assert_eq!(
+            registry.domain_id_by_tenant_binding("1001").await.unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_tenant_claims_before_lookup() {
+        let registry = test_registry("invalid-tenant").await;
+        for claims in [
+            json!({"sub": "subject"}),
+            json!({"sub": "subject", "tenant": ""}),
+            json!({"sub": "subject", "tenant": -1}),
+            json!({"sub": "subject", "tenant": 32.5}),
+            json!({"sub": "subject", "tenant": 32.0}),
+            json!({"sub": "subject", "tenant": true}),
+            json!({"sub": "subject", "tenant": null}),
+            json!({"sub": "subject", "tenant": [1001]}),
+            json!({"sub": "subject", "tenant": {"value": 1001}}),
+        ] {
+            assert!(
+                matches!(
+                    resolve_tenant_identity(
+                        &claims,
+                        "sub",
+                        "tenant",
+                        &registry,
+                        "https://idp.example".into(),
+                    )
+                    .await,
+                    Err(OidcError::AuthorizationFailed(reason)) if reason == "Missing or invalid tenant claim"
+                ),
+                "{claims}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_local_parts_without_using_email() {
+        let registry = test_registry("invalid-local").await;
+        for claims in [
+            json!({"sub": "subject", "tenant": 1001, "email": "other@elsewhere.example"}),
+            json!({"login": "", "tenant": 1001, "email": "other@elsewhere.example"}),
+            json!({"login": "subject@elsewhere.example", "tenant": 1001}),
+            json!({"login": 42, "tenant": 1001}),
+        ] {
+            assert!(
+                matches!(
+                    resolve_tenant_identity(
+                        &claims,
+                        "login",
+                        "tenant",
+                        &registry,
+                        "https://idp.example".into(),
+                    )
+                    .await,
+                    Err(OidcError::AuthorizationFailed(reason)) if reason == "Missing or invalid username claim"
+                ),
+                "{claims}"
+            );
+        }
+    }
 }
 
 #[cfg(all(test, stalwart_tests))]

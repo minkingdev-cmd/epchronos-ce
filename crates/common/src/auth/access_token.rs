@@ -93,11 +93,25 @@ impl Server {
                     .effective_permissions(&account.permissions, role_ids)
                     .await?;
 
+                #[cfg(feature = "enterprise")]
                 let member_of = account
                     .member_group_ids
                     .iter()
                     .map(|m| m.id() as u32)
                     .collect::<Box<[u32]>>();
+                #[cfg(not(feature = "enterprise"))]
+                let member_of = {
+                    let mut member_of = Vec::with_capacity(account.member_group_ids.len());
+                    for &group_id in account.member_group_ids.iter() {
+                        if matches!(
+                            self.registry().object::<Account>(group_id).await?,
+                            Some(Account::Group(group)) if group.domain_id == account.domain_id
+                        ) {
+                            member_of.push(group_id.document_id());
+                        }
+                    }
+                    member_of.into_boxed_slice()
+                };
                 let access_to = AccessTo::from_acl_items(
                     account_id,
                     &member_of,
@@ -174,6 +188,8 @@ impl Server {
                     revision_account,
                     credential_version,
                     account_id,
+                    #[cfg(not(feature = "enterprise"))]
+                    domain_id: Some(account.domain_id.document_id()),
                     // SPDX-SnippetBegin
                     // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
                     // SPDX-License-Identifier: LicenseRef-SEL
@@ -192,6 +208,8 @@ impl Server {
             Account::Group(GroupAccount {
                 roles,
                 permissions,
+                #[cfg(not(feature = "enterprise"))]
+                domain_id,
                 // SPDX-SnippetBegin
                 // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
                 // SPDX-License-Identifier: LicenseRef-SEL
@@ -203,6 +221,8 @@ impl Server {
             | Account::Resource(ResourceAccount {
                 roles,
                 permissions,
+                #[cfg(not(feature = "enterprise"))]
+                domain_id,
                 // SPDX-SnippetBegin
                 // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
                 // SPDX-License-Identifier: LicenseRef-SEL
@@ -234,6 +254,8 @@ impl Server {
                     revision_account,
                     credential_version: 0,
                     account_id,
+                    #[cfg(not(feature = "enterprise"))]
+                    domain_id: Some(domain_id.document_id()),
                     // SPDX-SnippetBegin
                     // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
                     // SPDX-License-Identifier: LicenseRef-SEL
@@ -324,6 +346,7 @@ impl Server {
 
     pub fn is_access_token_current(&self, access_token: &AccessToken) -> bool {
         !access_token.is_grant_revocation_pending(&self.inner.cache.grant_revocations)
+            && !access_token.is_external_revocation_pending(&self.inner.cache.grant_revocations)
             && !access_token.has_expired()
             && self
                 .inner
@@ -375,71 +398,13 @@ impl Server {
                         .caused_by(trc::location!()));
                 };
 
+                // The cache is shared by both core snapshots during a reload.
+                self.assert_authentication_core_current()?;
                 guard.insert(token.clone());
-                Ok(token)
-            }
-        }
-    }
-
-    pub(crate) async fn access_token_from_account(
-        &self,
-        account_id: u32,
-        account: Account,
-    ) -> trc::Result<Arc<AccessTokenInner>> {
-        let revision_account = hash_account(&account);
-        match self
-            .inner
-            .cache
-            .access_tokens
-            .get_value_or_guard_async(&account_id)
-            .await
-        {
-            Ok(token) => {
-                if token.revision_account == revision_account {
-                    trc::event!(
-                        Cache(CacheEvent::Hit),
-                        Key = account_id,
-                        Name = "accessToken",
-                    );
-
-                    Ok(token)
-                } else {
-                    // Token is stale, rebuild it
-                    trc::event!(
-                        Cache(CacheEvent::Stale),
-                        Key = account_id,
-                        Name = "accessToken",
-                    );
-
-                    debug_assert!(
-                        false,
-                        "Token is stale, invalidation should have been triggered"
-                    );
-                    let revision = rand::random::<u64>();
-                    let token: Arc<AccessTokenInner> = self
-                        .build_access_token(account, account_id, revision, revision_account)
-                        .await?
-                        .into();
-                    self.inner
-                        .cache
-                        .access_tokens
-                        .update(account_id, token.clone());
-                    Ok(token)
+                if let Err(err) = self.assert_authentication_core_current() {
+                    self.inner.cache.access_tokens.remove(&account_id);
+                    return Err(err);
                 }
-            }
-            Err(guard) => {
-                trc::event!(
-                    Cache(CacheEvent::Miss),
-                    Key = account_id,
-                    Name = "accessToken",
-                );
-
-                let revision = rand::random::<u64>();
-                let token: Arc<AccessTokenInner> = self
-                    .build_access_token(account, account_id, revision, revision_account)
-                    .await?
-                    .into();
-                guard.insert(token.clone());
                 Ok(token)
             }
         }
@@ -516,6 +481,15 @@ impl AccessToken {
         token_scope: Option<TokenScope>,
         remote_ip: IpAddr,
     ) -> trc::Result<Self> {
+        // A replacement account token does not re-authenticate the external credential.
+        if matches!(self.token_scope, Some(TokenScope::External { .. }))
+            && self.revision() != inner.revision()
+        {
+            return Err(trc::AuthEvent::Failed
+                .into_err()
+                .account_id(self.account_id())
+                .details("External OAuth session requires reauthentication"));
+        }
         if self.scope_idx == 0 {
             assert_credential_version(self.inner.credential_version, inner.credential_version)?;
         }
@@ -547,6 +521,11 @@ impl AccessToken {
 
     pub fn is_grant_revocation_pending(&self, revocations: &GrantRevocations) -> bool {
         self.grant_id().is_some() && self.revocation_epoch != revocations.epoch()
+    }
+
+    pub(crate) fn is_external_revocation_pending(&self, revocations: &GrantRevocations) -> bool {
+        matches!(self.token_scope, Some(TokenScope::External { .. }))
+            && self.revocation_epoch != revocations.epoch()
     }
 
     #[inline(always)]
@@ -633,6 +612,11 @@ impl AccessToken {
             .member_of
             .iter()
             .chain(self.inner.access_to.iter().map(|a| &a.account_id))
+    }
+
+    #[cfg(not(feature = "enterprise"))]
+    pub fn domain_id(&self) -> Option<u32> {
+        self.inner.domain_id
     }
 
     pub fn member_ids(&self) -> impl Iterator<Item = u32> {
@@ -770,6 +754,8 @@ impl AccessToken {
                 let inner = AccessTokenInner {
                     scopes: scopes.into_boxed_slice(),
                     account_id: old_inner.account_id,
+                    #[cfg(not(feature = "enterprise"))]
+                    domain_id: old_inner.domain_id,
                     // SPDX-SnippetBegin
                     // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
                     // SPDX-License-Identifier: LicenseRef-SEL
@@ -981,6 +967,8 @@ impl AccessToken {
             revocation_epoch: RevocationEpoch::default(),
             inner: Arc::new(AccessTokenInner {
                 account_id,
+                #[cfg(not(feature = "enterprise"))]
+                domain_id: None,
                 // SPDX-SnippetBegin
                 // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
                 // SPDX-License-Identifier: LicenseRef-SEL
@@ -1079,6 +1067,8 @@ impl AccessTokenInner {
     pub fn new_admin() -> Self {
         AccessTokenInner {
             account_id: RECOVERY_ADMIN_ID,
+            #[cfg(not(feature = "enterprise"))]
+            domain_id: None,
             // SPDX-SnippetBegin
             // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
             // SPDX-License-Identifier: LicenseRef-SEL
