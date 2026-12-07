@@ -18,7 +18,7 @@ use common::{
 };
 use registry::{
     schema::{
-        enums::{TaskStoreMaintenanceType, TaskType},
+        enums::TaskStoreMaintenanceType,
         structs::{Task, TaskExternalPublicKeyMaintenance, TaskStatus, TaskStoreMaintenance},
     },
     types::EnumImpl,
