@@ -211,6 +211,7 @@ impl BroadcastReceiver {
         match event {
             BroadcastEvent::PushNotification(notification) => {
                 inner.mark_caches_stale_for(&notification);
+                // Stamping on receipt permits cross-node replay, a multi-node limitation outside single-node P0.
                 inner.publish_push_notification(notification).await;
             }
             BroadcastEvent::PushServerUpdate(account_id) => {

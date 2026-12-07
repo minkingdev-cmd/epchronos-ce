@@ -4,10 +4,13 @@
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
-use crate::config::smtp::{
-    queue::QueueName,
-    report::AggregateFrequency,
-    resolver::{Policy, Tlsa},
+use crate::{
+    cache::http_auth::RevocationEpoch,
+    config::smtp::{
+        queue::QueueName,
+        report::AggregateFrequency,
+        resolver::{Policy, Tlsa},
+    },
 };
 use ahash::RandomState;
 use mail_auth::{dmarc::DmarcRecord, mta_sts::TlsRptRecord};
@@ -29,6 +32,7 @@ pub mod subscribers;
 pub enum PushEvent {
     Publish {
         notification: PushNotification,
+        epoch: RevocationEpoch,
     },
     PushServerRegister {
         activate: Vec<u32>,

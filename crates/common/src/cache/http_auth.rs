@@ -12,6 +12,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 use store::rand;
+use tokio::sync::{Mutex, MutexGuard};
 use utils::cache::{Cache, CacheItemWeight, TtlClock};
 
 pub struct HttpAuthEntries {
@@ -32,10 +33,30 @@ pub struct HttpAuthKey([u64; 2]);
 pub struct HttpAuthKeyHasher(u64);
 
 #[derive(Debug, Default)]
-pub struct GrantRevocations(AtomicU64);
+pub struct GrantRevocations {
+    epoch: AtomicU64,
+    change: Mutex<()>,
+}
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RevocationEpoch(u64);
+
+pub struct RevocationChange<'a> {
+    epoch: &'a AtomicU64,
+    _lock: MutexGuard<'a, ()>,
+}
+
+impl Drop for RevocationChange<'_> {
+    fn drop(&mut self) {
+        self.epoch.fetch_add(1, Ordering::Release);
+    }
+}
+
+impl RevocationEpoch {
+    fn is_stable(self) -> bool {
+        self.0 & 1 == 0
+    }
+}
 
 impl HttpAuthEntries {
     pub fn new(weight_capacity: u64) -> Self {
@@ -91,15 +112,50 @@ impl HttpAuthEntries {
         self.entries.insert(key, entry);
     }
 
-    fn clear(&self) {
+    pub(super) fn clear(&self) {
         self.entries.clear();
+    }
+
+    pub(super) fn evict_grants(&self, grant_ids: &[u64]) {
+        self.retain(|entry| {
+            entry
+                .token_scope
+                .and_then(TokenScope::grant_id)
+                .is_none_or(|grant_id| !grant_ids.contains(&grant_id))
+        });
     }
 }
 
 impl GrantRevocations {
     #[inline]
     pub fn epoch(&self) -> RevocationEpoch {
-        RevocationEpoch(self.0.load(Ordering::Acquire))
+        RevocationEpoch(self.epoch.load(Ordering::Acquire))
+    }
+
+    pub async fn stable_epoch(&self) -> RevocationEpoch {
+        let _lock = self.change.lock().await;
+        self.epoch()
+    }
+
+    pub async fn is_current(&self, epoch: RevocationEpoch) -> bool {
+        let _lock = self.change.lock().await;
+        self.epoch() == epoch
+    }
+
+    pub async fn begin_change(&self) -> RevocationChange<'_> {
+        let lock = self.change.lock().await;
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        RevocationChange {
+            epoch: &self.epoch,
+            _lock: lock,
+        }
+    }
+
+    pub(super) fn begin_change_in_place(&self) -> RevocationChange<'_> {
+        // The synchronous cache invalidation callers run on the multi-thread server runtime.
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(self.begin_change())
+        })
     }
 
     pub fn insert(
@@ -109,33 +165,13 @@ impl GrantRevocations {
         entry: HttpAuthCache,
         epoch: RevocationEpoch,
     ) {
-        if self.epoch() == epoch {
+        if epoch.is_stable() && self.epoch() == epoch {
             let key = entries.key(token);
             entries.insert(key, entry);
             if self.epoch() != epoch {
                 entries.entries.remove(&key);
             }
         }
-    }
-
-    pub fn evict(&self, entries: &HttpAuthEntries, grant_ids: &[u64]) {
-        self.advance();
-        entries.retain(|entry| {
-            entry
-                .token_scope
-                .and_then(TokenScope::grant_id)
-                .is_none_or(|grant_id| !grant_ids.contains(&grant_id))
-        });
-    }
-
-    pub fn clear(&self, entries: &HttpAuthEntries) {
-        self.advance();
-        entries.clear();
-    }
-
-    #[inline]
-    fn advance(&self) {
-        self.0.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -177,6 +213,35 @@ impl BuildHasher for HttpAuthKeyHasher {
 impl CacheItemWeight for HttpAuthKey {
     fn weight(&self) -> u64 {
         size_of::<HttpAuthKey>() as u64
+    }
+}
+
+#[cfg(test)]
+mod epoch_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn writers_serialize_and_stale_epochs_cannot_admit() {
+        let revocations = GrantRevocations::default();
+        let initial = revocations.stable_epoch().await;
+        assert!(revocations.is_current(initial).await);
+        let first = revocations.begin_change().await;
+        assert_eq!(revocations.epoch(), RevocationEpoch(1));
+        let stale_admission = revocations.is_current(initial);
+        tokio::pin!(stale_admission);
+        assert!(futures::poll!(stale_admission.as_mut()).is_pending());
+        let second = revocations.begin_change();
+        tokio::pin!(second);
+        assert!(futures::poll!(second.as_mut()).is_pending());
+        drop(first);
+
+        assert!(!stale_admission.await);
+        let second = second.await;
+        assert_eq!(revocations.epoch(), RevocationEpoch(3));
+        drop(second);
+        let current = revocations.stable_epoch().await;
+        assert_eq!(current, RevocationEpoch(4));
+        assert!(revocations.is_current(current).await);
     }
 }
 

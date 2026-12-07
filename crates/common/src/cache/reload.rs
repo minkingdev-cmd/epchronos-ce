@@ -166,9 +166,12 @@ impl Server {
                             .await;
 
                         if bootstrap.errors.is_empty() {
-                            // Update core
-                            self.inner.shared_core.store(core.into());
-                            self.invalidate_local_auth_caches();
+                            {
+                                let _change =
+                                    self.inner.cache.grant_revocations.begin_change().await;
+                                self.inner.shared_core.store(core.into());
+                                self.invalidate_local_auth_caches();
+                            }
                             if !self.registry().is_recovery_mode()
                                 && self
                                     .inner

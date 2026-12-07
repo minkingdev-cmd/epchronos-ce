@@ -7,6 +7,7 @@
 use crate::{
     Inner, Server,
     auth::{EmailAddressRef, EmailCache},
+    cache::http_auth::RevocationChange,
     gateway::resolver::KeyCacheKey,
     ipc::{BroadcastEvent, CacheInvalidation, PushEvent, PushNotification},
 };
@@ -516,9 +517,14 @@ impl Server {
         }
     }
 
-    pub async fn invalidate_caches(
+    pub async fn invalidate_caches(&self, changes: CacheInvalidationBuilder) -> trc::Result<()> {
+        self.invalidate_caches_after_write(changes, None).await
+    }
+
+    pub async fn invalidate_caches_after_write(
         &self,
         mut changes: CacheInvalidationBuilder,
+        change: Option<RevocationChange<'_>>,
     ) -> trc::Result<()> {
         for account_id in std::mem::take(&mut changes.revoke_oauth_grants) {
             if let Err(err) = self.revoke_oauth_grants(account_id, &mut changes).await {
@@ -563,9 +569,7 @@ impl Server {
                 Err(err) => {
                     // The registry change has committed; evict stale authorization even
                     // if the index lookup cannot identify the affected accounts.
-                    self.invalidate_all_local_caches();
-                    self.cluster_broadcast(BroadcastEvent::CacheInvalidateAll)
-                        .await;
+                    self.invalidate_after_resolution_error(change).await;
                     return Err(err
                         .id(u64::from(id))
                         .details("Failed to resolve access-token invalidations"));
@@ -593,10 +597,19 @@ impl Server {
 
             while let Some(role_id) = role_ids.pop() {
                 if fetched_role_ids.insert(role_id) {
-                    let linked_objects = self
+                    let linked_objects = match self
                         .registry()
                         .linked_objects(ObjectId::new(ObjectType::Role, role_id.into()))
-                        .await?;
+                        .await
+                    {
+                        Ok(objects) => objects,
+                        Err(err) => {
+                            if change.is_some() {
+                                self.invalidate_after_resolution_error(change).await;
+                            }
+                            return Err(err);
+                        }
+                    };
                     for linked_object in linked_objects {
                         match linked_object.object() {
                             ObjectType::Account => {
@@ -630,10 +643,28 @@ impl Server {
         }
 
         let changes = changes.into_iter().collect::<Vec<_>>();
-        self.invalidate_local_caches(&changes);
+        let affects_all = self.affects_all_push_owners(&changes);
+        let change = if change.is_none() && Self::changes_authorisation(&changes, affects_all) {
+            Some(self.inner.cache.grant_revocations.begin_change().await)
+        } else {
+            change
+        };
+        self.apply_local_cache_invalidations(&changes, affects_all);
+        drop(change);
         self.cluster_broadcast(BroadcastEvent::CacheInvalidate(changes))
             .await;
         Ok(())
+    }
+
+    async fn invalidate_after_resolution_error(&self, change: Option<RevocationChange<'_>>) {
+        let change = match change {
+            Some(change) => change,
+            None => self.inner.cache.grant_revocations.begin_change().await,
+        };
+        self.clear_all_local_caches();
+        drop(change);
+        self.cluster_broadcast(BroadcastEvent::CacheInvalidateAll)
+            .await;
     }
 
     // SPDX-SnippetBegin
@@ -662,29 +693,32 @@ impl Server {
 
     pub(super) fn invalidate_local_auth_caches(&self) {
         self.inner.cache.access_tokens.clear();
-        self.inner
-            .cache
-            .grant_revocations
-            .clear(&self.inner.cache.http_auth);
+        self.inner.cache.http_auth.clear();
     }
 
     pub fn invalidate_all_local_caches(&self) {
+        let _change = self.inner.cache.grant_revocations.begin_change_in_place();
+        self.clear_all_local_caches();
+    }
+
+    fn clear_all_local_caches(&self) {
         self.invalidate_all_local_negative_caches();
-        self.invalidate_local_auth_caches();
         self.inner.cache.domains.clear();
         self.inner.cache.domain_names.clear();
-        self.inner.cache.emails.clear();
         // SPDX-SnippetBegin
         // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
         // SPDX-License-Identifier: LicenseRef-SEL
         #[cfg(feature = "enterprise")]
         self.inner.cache.tenants.clear();
         // SPDX-SnippetEnd
+        self.inner.cache.accounts.clear();
+        self.inner.cache.roles.clear();
+        self.invalidate_local_auth_caches();
+
+        self.inner.cache.emails.clear();
         self.inner.cache.clear_resources();
         self.inner.cache.metadata_viewers.clear();
         self.inner.cache.dkim_signers.clear();
-        self.inner.cache.accounts.clear();
-        self.inner.cache.roles.clear();
         self.inner.cache.lists.clear();
         self.inner.cache.directory_recipients.clear();
         self.inner.data.logos.lock().clear();
@@ -721,6 +755,33 @@ impl Server {
     }
 
     pub fn invalidate_local_caches(&self, changes: &[CacheInvalidation]) {
+        let affects_all = self.affects_all_push_owners(changes);
+        let _change = Self::changes_authorisation(changes, affects_all)
+            .then(|| self.inner.cache.grant_revocations.begin_change_in_place());
+        self.apply_local_cache_invalidations(changes, affects_all);
+    }
+
+    fn affects_all_push_owners(&self, changes: &[CacheInvalidation]) -> bool {
+        changes.iter().any(|change| match change {
+            CacheInvalidation::Domain(_) => true,
+            CacheInvalidation::Role(id) => self.core.network.security.is_default_role(*id),
+            _ => false,
+        })
+    }
+
+    fn changes_authorisation(changes: &[CacheInvalidation], affects_all: bool) -> bool {
+        affects_all
+            || changes.iter().any(|change| {
+                matches!(
+                    change,
+                    CacheInvalidation::AccessToken(_)
+                        | CacheInvalidation::Account(_)
+                        | CacheInvalidation::OAuthGrant { .. }
+                )
+            })
+    }
+
+    fn apply_local_cache_invalidations(&self, changes: &[CacheInvalidation], affects_all: bool) {
         let cache = &self.inner.cache;
         let mut negative_emails: AHashSet<(u32, u32)> = AHashSet::new();
         let mut http_auth_accounts = IdFilter::default();
@@ -740,7 +801,6 @@ impl Server {
         for change in changes {
             match change {
                 CacheInvalidation::AccessToken(id) => {
-                    cache.access_tokens.remove(id);
                     http_auth_accounts.insert(*id);
                 }
                 CacheInvalidation::GroupwareResources(id) => {
@@ -839,9 +899,12 @@ impl Server {
         // SPDX-SnippetEnd
 
         if default_role_changed {
-            cache.access_tokens.clear();
-            cache.http_auth.retain(|_| false);
+            self.invalidate_local_auth_caches();
         } else {
+            // Evict derived tokens after their role/domain dependencies.
+            for id in &http_auth_accounts.0 {
+                cache.access_tokens.remove(id);
+            }
             match http_auth_accounts.0.as_slice() {
                 [] => {}
                 &[account_id] => {
@@ -855,17 +918,14 @@ impl Server {
             }
         }
 
-        if !revoked_grants.is_empty() {
-            cache
-                .grant_revocations
-                .evict(&cache.http_auth, &revoked_grants);
-        }
-
         if !domain_names.is_empty() {
             cache
                 .domain_names
                 .inner()
                 .retain(|_, v| !domain_names.contains(*v));
+        }
+        if !revoked_grants.is_empty() {
+            cache.http_auth.evict_grants(&revoked_grants);
         }
 
         if !email_accounts.is_empty() || !email_lists.is_empty() {
@@ -905,15 +965,20 @@ impl Server {
             });
         }
 
-        if self.core.network.roles.push_notifications && !http_auth_accounts.is_empty() {
-            let account_ids = std::mem::take(&mut http_auth_accounts.0);
+        if self.core.network.roles.push_notifications
+            && (affects_all || !http_auth_accounts.is_empty() || !email_accounts.is_empty())
+        {
+            let event = if affects_all {
+                PushEvent::AccessChangedAll
+            } else {
+                http_auth_accounts.0.extend(email_accounts.0);
+                PushEvent::AccessChanged {
+                    account_ids: http_auth_accounts.0,
+                }
+            };
             let push_tx = self.inner.ipc.push_tx.clone();
             tokio::spawn(async move {
-                if push_tx
-                    .send(PushEvent::AccessChanged { account_ids })
-                    .await
-                    .is_err()
-                {
+                if push_tx.send(event).await.is_err() {
                     trc::event!(
                         Server(trc::ServerEvent::ThreadError),
                         Details = "Error sending push access change.",
