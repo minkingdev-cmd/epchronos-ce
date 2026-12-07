@@ -53,6 +53,7 @@ impl PostgresStore {
         mut batch: Batch<'_>,
         assigned_ids: &mut AssignedIds,
     ) -> trc::Result<()> {
+        batch.reject_expected_change_id()?;
         let start = Instant::now();
         let mut retry_count = 0;
         let mut new_key_asserts = NewKeyAsserts::CheckedByInsert;

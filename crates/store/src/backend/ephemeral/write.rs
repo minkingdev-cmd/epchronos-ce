@@ -18,6 +18,7 @@ impl EphemeralStore {
         batch: Batch<'_>,
         result: &mut AssignedIds,
     ) -> trc::Result<()> {
+        batch.reject_expected_change_id()?;
         let mut cursor = BatchCursor::new(&batch);
         let mut log_buf = Vec::new();
         let mut log_scratch = Vec::new();

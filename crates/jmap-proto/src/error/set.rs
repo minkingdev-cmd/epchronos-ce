@@ -129,6 +129,9 @@ pub enum SetErrorType {
     PrimaryKeyViolation,
     #[serde(rename = "validationFailed")]
     ValidationFailed,
+    // EPChronos errors
+    #[serde(rename = "epchronos:notApplied")]
+    NotApplied,
 }
 
 impl SetErrorType {
@@ -168,6 +171,7 @@ impl SetErrorType {
             SetErrorType::InvalidForeignKey => "invalidForeignKey",
             SetErrorType::PrimaryKeyViolation => "primaryKeyViolation",
             SetErrorType::ValidationFailed => "validationFailed",
+            SetErrorType::NotApplied => "epchronos:notApplied",
         }
     }
 }

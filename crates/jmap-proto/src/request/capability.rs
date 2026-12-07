@@ -107,6 +107,8 @@ pub enum Capability {
     Metadata = 1 << 20,
     #[serde(rename(serialize = "urn:ietf:params:jmap:mdn"))]
     Mdn = 1 << 21,
+    #[serde(rename(serialize = "urn:epchronos:jmap:set-unit"))]
+    SetUnit = 1 << 22,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -366,6 +368,7 @@ impl Capability {
             Capability::EmailPush => "urn:ietf:params:jmap:emailpush",
             Capability::Metadata => "urn:ietf:params:jmap:metadata",
             Capability::Mdn => "urn:ietf:params:jmap:mdn",
+            Capability::SetUnit => "urn:epchronos:jmap:set-unit",
         }
     }
 
@@ -403,6 +406,7 @@ impl Capability {
             Capability::EmailPush,
             Capability::Metadata,
             Capability::Mdn,
+            Capability::SetUnit,
         ]
     }
 }
@@ -581,6 +585,7 @@ impl Capability {
             "urn:ietf:params:jmap:emailpush" => Capability::EmailPush,
             "urn:ietf:params:jmap:metadata" => Capability::Metadata,
             "urn:ietf:params:jmap:mdn" => Capability::Mdn,
+            "urn:epchronos:jmap:set-unit" => Capability::SetUnit,
         )
         .copied()
     }

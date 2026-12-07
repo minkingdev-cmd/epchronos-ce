@@ -70,6 +70,7 @@ impl FdbStore {
         mut batch: Batch<'_>,
         result: &mut AssignedIds,
     ) -> trc::Result<()> {
+        batch.reject_expected_change_id()?;
         let mut start = Instant::now();
         let mut retry_count = 0;
         let mut throttle = Throttle::new(batch.priority);

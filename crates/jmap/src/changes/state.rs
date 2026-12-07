@@ -7,6 +7,13 @@
 use common::{GroupwareResources, MessageStoreCache, Server, storage::metadata::MetadataViewer};
 use jmap_proto::types::state::State;
 use std::future::Future;
+use store::{
+    Store, ValueKey,
+    write::{
+        ValueClass,
+        metadata::{MetadataClass, ViewerState},
+    },
+};
 use trc::AddContext;
 use types::{
     ChangeId,
@@ -83,6 +90,27 @@ impl StateManager for Server {
 }
 
 impl ViewerChangeId {
+    pub(crate) async fn read(
+        store: &Store,
+        viewer: Option<MetadataViewer>,
+        owner_id: u32,
+        collection: Collection,
+    ) -> trc::Result<Self> {
+        let Some(viewer) = viewer else {
+            return Ok(Self::default());
+        };
+        store
+            .get_value::<ViewerState>(ValueKey {
+                account_id: viewer.account_id(),
+                collection: collection.into(),
+                document_id: 0,
+                class: ValueClass::Metadata(MetadataClass::Owner { owner: owner_id }),
+            })
+            .await
+            .caused_by(trc::location!())
+            .map(|state| Self(state.map_or(0, |state| state.change_id)))
+    }
+
     pub fn state(self, shared: State) -> State {
         max_state(shared, self.0)
     }

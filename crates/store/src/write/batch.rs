@@ -43,6 +43,7 @@ impl BatchBuilder {
             current_document_id: None,
             changes: Default::default(),
             changed_collections: Default::default(),
+            expected_change_id: None,
             change_accounts: Vec::new(),
             reservations: Vec::new(),
             bounds: Vec::new(),
@@ -696,6 +697,14 @@ impl BatchBuilder {
         !self.commit_points.is_empty()
     }
 
+    pub fn expect_change_id(&mut self, account_id: u32, group: ChangeGroup, previous: i64) {
+        self.expected_change_id = Some((ChangeCounter { account_id, group }, previous));
+    }
+
+    pub(crate) fn has_expected_change_id(&self) -> bool {
+        self.expected_change_id.is_some()
+    }
+
     pub fn commit_point_count(&self) -> usize {
         self.commit_points.len()
     }
@@ -836,6 +845,7 @@ impl BatchBuilder {
 
     pub fn build_one(&mut self, commit_point: CommitPoint) -> Batch<'_> {
         Batch {
+            expected_change_id: self.expected_change_id,
             change_accounts: &self.change_accounts
                 [commit_point.change_account_start..commit_point.change_account_end],
             reservations: &self.reservations

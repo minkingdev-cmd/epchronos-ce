@@ -29,7 +29,7 @@ use crate::calendar_event::{
         validate_time_zones,
     },
 };
-use crate::changes::state::JmapCacheState;
+use crate::changes::state::{JmapCacheState, ViewerChangeId};
 use crate::generate_uid;
 use calcard::{
     common::{
@@ -86,7 +86,10 @@ use jmap_proto::{
     error::set::{SetError, SetErrorType},
     method::set::{SetRequest, SetResponse},
     object::calendar_event,
-    request::{MaybeInvalid, capability::CapabilityIds},
+    request::{
+        MaybeInvalid,
+        capability::{Capability, CapabilityIds},
+    },
     types::state::State,
 };
 use jmap_tools::{Element, JsonPointer, JsonPointerHandler, JsonPointerItem, Key, Map, Value};
@@ -96,7 +99,9 @@ use store::{
     ValueKey,
     ahash::{AHashMap, AHashSet},
     roaring::RoaringBitmap,
-    write::{Archive, ArchiveBytes, BatchBuilder, Slot, now, serialize::rkyv_deserialize},
+    write::{
+        Archive, ArchiveBytes, BatchBuilder, Slot, ValueClass, now, serialize::rkyv_deserialize,
+    },
 };
 use trc::AddContext;
 use types::{
@@ -198,6 +203,13 @@ impl CalendarEventSet for Server {
         session: &HttpSessionData,
         using: CapabilityIds,
     ) -> trc::Result<SetResponse<calendar_event::CalendarEvent>> {
+        if request.arguments.all_or_nothing
+            && (request.if_in_state.is_none() || !using.contains(Capability::SetUnit))
+        {
+            return Err(trc::JmapEvent::InvalidArguments.into_err().details(
+                "epchronos:allOrNothing requires ifInState and urn:epchronos:jmap:set-unit in using.",
+            ));
+        }
         let account_id = request.account_id.document_id();
         let locks = self
             .acquire_create_locks(
@@ -238,8 +250,52 @@ impl CalendarEventSet for Server {
     ) -> trc::Result<SetResponse<calendar_event::CalendarEvent>> {
         let account_id = request.account_id.document_id();
         let metadata = ObjectMetadata::new(self, access_token, using, MetadataType::CalendarEvent);
-        let sampled = metadata.viewer_change_id(self, account_id).await?;
-        let cache = if uids_locked {
+        let expected_change_id = if request.if_in_state.is_some() {
+            if self.store().id() != "rocksdb" {
+                return Err(trc::JmapEvent::InvalidArguments
+                    .into_err()
+                    .details("CalendarEvent/set ifInState requires RocksDB"));
+            }
+
+            // The wire state is max(event state, viewer state), not the Calendar counter.
+            // Sample the counter before validating the supplied token against both states.
+            Some(
+                self.store()
+                    .get_counter(ValueKey {
+                        account_id,
+                        collection: 0,
+                        document_id: 0,
+                        class: ValueClass::ChangeId(SyncCollection::Calendar.change_group()),
+                    })
+                    .await?,
+            )
+        } else {
+            None
+        };
+        let sampled = if expected_change_id.is_some() {
+            ViewerChangeId::read(
+                self.store(),
+                metadata.state_viewer(),
+                account_id,
+                Collection::CalendarEvent,
+            )
+            .await?
+        } else {
+            metadata.viewer_change_id(self, account_id).await?
+        };
+        let cache = if let Some(expected) = expected_change_id {
+            self.fetch_groupware_resources_at(
+                access_token.account_id(),
+                account_id,
+                SyncCollection::Calendar,
+                u64::try_from(expected).map_err(|_| {
+                    trc::StoreEvent::DataCorruption
+                        .into_err()
+                        .details("Negative Calendar change counter")
+                })?,
+            )
+            .await?
+        } else if uids_locked {
             self.fetch_locked_groupware_resources(
                 access_token.account_id(),
                 account_id,
@@ -1637,16 +1693,72 @@ impl CalendarEventSet for Server {
             response.destroyed.push(id);
         }
 
+        if request.arguments.all_or_nothing
+            && (!response.not_created.is_empty()
+                || !response.not_updated.is_empty()
+                || !response.not_destroyed.is_empty())
+        {
+            let not_applied = || {
+                SetError::new(SetErrorType::NotApplied).with_description(
+                    "The epchronos:allOrNothing unit was aborted because an object failed validation.",
+                )
+            };
+            for id in created_slots.into_create_ids() {
+                if !response.not_created.contains_key(&id) {
+                    response.not_created.append(id, not_applied());
+                }
+            }
+            for (id, _) in std::mem::take(&mut response.updated) {
+                let id = MaybeInvalid::Value(id);
+                if !response.not_updated.contains_key(&id) {
+                    response.not_updated.append(id, not_applied());
+                }
+            }
+            for id in response.destroyed.drain(..) {
+                let id = MaybeInvalid::Value(id);
+                if !response.not_destroyed.contains_key(&id) {
+                    response.not_destroyed.append(id, not_applied());
+                }
+            }
+            return Ok(response);
+        }
+
         // Write changes
-        if !batch.is_empty() {
+        let has_writes = !batch.is_empty();
+        if let Some(expected) = expected_change_id {
+            batch.expect_change_id(
+                account_id,
+                SyncCollection::Calendar.change_group(),
+                expected,
+            );
+        }
+        if has_writes || expected_change_id.is_some() {
             let assigned_ids = match context.metadata.commit(self, batch).await {
                 Ok(assigned_ids) => assigned_ids,
                 Err(err) if err.is_assertion_failure() => {
-                    reject_uncommitted(
-                        &mut response,
-                        created_slots.into_create_ids(),
-                        "Another process modified this calendar event, please try again.",
-                    );
+                    if request.arguments.all_or_nothing {
+                        // The counter guard passed, and the store does not identify the failed object.
+                        let not_applied = || {
+                            SetError::new(SetErrorType::NotApplied).with_description(
+                                "The epchronos:allOrNothing unit was aborted at commit.",
+                            )
+                        };
+                        for id in created_slots.into_create_ids() {
+                            response.not_created.append(id, not_applied());
+                        }
+                        for (id, _) in response.updated.drain() {
+                            response.not_updated.set(id, not_applied());
+                        }
+                        for id in response.destroyed.drain(..) {
+                            response.not_destroyed.set(id, not_applied());
+                        }
+                    } else {
+                        reject_uncommitted(
+                            &mut response,
+                            created_slots.into_create_ids(),
+                            "Another process modified this calendar event, please try again.",
+                        );
+                    }
                     return Ok(response);
                 }
                 Err(err) => return Err(err.caused_by(trc::location!())),
@@ -1658,9 +1770,11 @@ impl CalendarEventSet for Server {
                 response.add_created_properties(&create_id, server_set);
             }
 
-            response.new_state =
-                State::Exact(assigned_ids.last_change_id(account_id, SyncCollection::Calendar))
-                    .into();
+            if has_writes {
+                response.new_state =
+                    State::Exact(assigned_ids.last_change_id(account_id, SyncCollection::Calendar))
+                        .into();
+            }
         }
 
         Ok(response)
