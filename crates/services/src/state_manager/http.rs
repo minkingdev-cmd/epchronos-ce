@@ -26,7 +26,12 @@ use reqwest::{
     Method, StatusCode,
     header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE},
 };
-use std::time::{Duration, Instant};
+use std::{
+    future::{Future, poll_fn},
+    pin::pin,
+    task::Poll,
+    time::{Duration, Instant},
+};
 use store::write::now;
 use tokio::sync::{mpsc, watch};
 use trc::PushSubscriptionEvent;
@@ -63,6 +68,7 @@ impl PushRegistration {
         push_tx: mpsc::Sender<Event>,
         push_timeout: Duration,
         server: Server,
+        mut delivery_gate: watch::Receiver<usize>,
     ) {
         let subscription = self.server.clone();
         let push_client = push_client.clone();
@@ -82,29 +88,32 @@ impl PushRegistration {
             let mut is_gone = false;
 
             for notification in &batch.notifications {
-                if !delivery_covers(&members, notification.recipient()) {
-                    continue;
-                }
                 match notification {
                     PushNotification::StateChange(_) | PushNotification::ViewerStateChange(_) => {}
                     PushNotification::CalendarAlert(calendar_alert) => {
-                        let payload = PushObject::CalendarAlert {
-                            account_id: calendar_alert.event_account_id.into(),
-                            calendar_event_id: calendar_alert.event_id.into(),
-                            uid: calendar_alert.uid.clone(),
-                            recurrence_id: calendar_alert.recurrence_id.map(|timestamp| {
-                                JSCalendarDateTime::new(timestamp, true).to_rfc3339()
-                            }),
-                            alert_id: calendar_alert.alert_id.clone(),
-                        };
-                        match post_object(
-                            &push_client,
-                            &subscription,
-                            &payload,
-                            push_timeout,
-                            vapid,
-                            Urgency::Normal,
-                        )
+                        match guarded_post(&mut delivery_gate, async {
+                            if !delivery_covers(&members, calendar_alert.account_id) {
+                                return PushOutcome::Done;
+                            }
+                            let payload = PushObject::CalendarAlert {
+                                account_id: calendar_alert.event_account_id.into(),
+                                calendar_event_id: calendar_alert.event_id.into(),
+                                uid: calendar_alert.uid.clone(),
+                                recurrence_id: calendar_alert.recurrence_id.map(|timestamp| {
+                                    JSCalendarDateTime::new(timestamp, true).to_rfc3339()
+                                }),
+                                alert_id: calendar_alert.alert_id.clone(),
+                            };
+                            post_object(
+                                &push_client,
+                                &subscription,
+                                &payload,
+                                push_timeout,
+                                vapid,
+                                Urgency::Normal,
+                            )
+                            .await
+                        })
                         .await
                         {
                             PushOutcome::Done => {}
@@ -114,6 +123,9 @@ impl PushRegistration {
                         }
                     }
                     PushNotification::EmailPush(email_push) => {
+                        if !delivery_covers(&members, email_push.account_id) {
+                            continue;
+                        }
                         if let Some(config) = subscription
                             .email_push
                             .iter()
@@ -168,29 +180,35 @@ impl PushRegistration {
                 }
             }
 
-            let mut changed = VecMap::new();
-            if members.has_changed().is_ok() {
-                let allowed = members.borrow();
-                for ((recipient, account_id), changes) in &batch.state_changes {
-                    if allowed.contains(recipient) {
-                        let states = changed.get_mut_or_insert(*account_id);
-                        for (&data_type, state) in changes {
-                            if let State::Exact(change_id) = state {
-                                merge_state(states, data_type, *change_id);
+            if !batch.state_changes.is_empty() {
+                match guarded_post(&mut delivery_gate, async {
+                    let mut changed = VecMap::new();
+                    if members.has_changed().is_ok() {
+                        let allowed = members.borrow();
+                        for ((recipient, account_id), changes) in &batch.state_changes {
+                            if allowed.contains(recipient) {
+                                let states = changed.get_mut_or_insert(*account_id);
+                                for (&data_type, state) in changes {
+                                    if let State::Exact(change_id) = state {
+                                        merge_state(states, data_type, *change_id);
+                                    }
+                                }
                             }
                         }
                     }
-                }
-            }
-            if !changed.is_empty() {
-                match post_object(
-                    &push_client,
-                    &subscription,
-                    &PushObject::StateChange { changed },
-                    push_timeout,
-                    vapid,
-                    Urgency::Normal,
-                )
+                    if changed.is_empty() {
+                        return PushOutcome::Done;
+                    }
+                    post_object(
+                        &push_client,
+                        &subscription,
+                        &PushObject::StateChange { changed },
+                        push_timeout,
+                        vapid,
+                        Urgency::Normal,
+                    )
+                    .await
+                })
                 .await
                 {
                     PushOutcome::Done => {}
@@ -200,9 +218,7 @@ impl PushRegistration {
             }
 
             for (account_id, email_push) in email_pushes {
-                if email_push.emails.is_empty()
-                    || !delivery_covers(&members, account_id.document_id())
-                {
+                if email_push.emails.is_empty() {
                     continue;
                 }
 
@@ -212,14 +228,20 @@ impl PushRegistration {
                     state: email_push.change_id.map(State::Exact),
                 };
 
-                match post_object(
-                    &push_client,
-                    &subscription,
-                    &payload,
-                    push_timeout,
-                    vapid,
-                    email_push.urgency,
-                )
+                match guarded_post(&mut delivery_gate, async {
+                    if !delivery_covers(&members, account_id.document_id()) {
+                        return PushOutcome::Done;
+                    }
+                    post_object(
+                        &push_client,
+                        &subscription,
+                        &payload,
+                        push_timeout,
+                        vapid,
+                        email_push.urgency,
+                    )
+                    .await
+                })
                 .await
                 {
                     PushOutcome::Done => {}
@@ -273,6 +295,40 @@ impl PushRegistration {
 
 fn delivery_covers(members: &watch::Receiver<Vec<u32>>, recipient: u32) -> bool {
     members.borrow().contains(&recipient) && members.has_changed().is_ok()
+}
+
+pub(super) async fn guarded_post(
+    gate: &mut watch::Receiver<usize>,
+    post: impl Future<Output = PushOutcome>,
+) -> PushOutcome {
+    let mut post = pin!(post);
+    let mut started = false;
+    loop {
+        if gate.wait_for(|pending| *pending == 0).await.is_err() {
+            return PushOutcome::Done;
+        }
+        if let Some(outcome) = poll_fn(|cx| {
+            // Hold the watch read lock only for the poll that can dispatch a POST.
+            let pending = if started {
+                gate.borrow()
+            } else {
+                gate.borrow_and_update()
+            };
+            if started && pending.has_changed() {
+                // Do not resume an old request: it could still redirect or retry.
+                return Poll::Ready(Some(PushOutcome::Done));
+            }
+            if *pending != 0 {
+                return Poll::Ready(None);
+            }
+            started = true;
+            post.as_mut().poll(cx).map(Some)
+        })
+        .await
+        {
+            return outcome;
+        }
+    }
 }
 
 async fn post_object(
@@ -413,5 +469,48 @@ pub(crate) async fn http_request(
 
             PushOutcome::Retry
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        cell::Cell,
+        task::{Context, Waker},
+    };
+
+    #[test]
+    fn revalidation_blocks_new_posts_and_stops_an_in_flight_post() {
+        let (gate, mut old_gate) = watch::channel(0);
+        let mut new_gate = gate.subscribe();
+        let mut cx = Context::from_waker(Waker::noop());
+        let polls = Cell::new(0);
+        let mut old_post = pin!(guarded_post(
+            &mut old_gate,
+            poll_fn(|_| {
+                polls.set(polls.get() + 1);
+                Poll::Pending
+            })
+        ));
+        assert!(old_post.as_mut().poll(&mut cx).is_pending());
+
+        gate.send_modify(|pending| *pending += 1);
+        gate.send_modify(|pending| *pending += 1);
+        let mut new_post = pin!(guarded_post(&mut new_gate, async { PushOutcome::Retry }));
+        assert!(new_post.as_mut().poll(&mut cx).is_pending());
+        gate.send_modify(|pending| *pending -= 1);
+        assert!(new_post.as_mut().poll(&mut cx).is_pending());
+        gate.send_modify(|pending| *pending -= 1);
+
+        assert!(matches!(
+            old_post.as_mut().poll(&mut cx),
+            Poll::Ready(PushOutcome::Done)
+        ));
+        assert_eq!(polls.get(), 1);
+        assert!(matches!(
+            new_post.as_mut().poll(&mut cx),
+            Poll::Ready(PushOutcome::Retry)
+        ));
     }
 }

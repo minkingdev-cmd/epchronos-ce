@@ -6,9 +6,9 @@
 
 use super::{
     Event,
-    http::{build_push_client, http_request},
+    http::{PushOutcome, build_push_client, guarded_post, http_request},
 };
-use crate::state_manager::{DeliveryResult, PushBatch, PushRegistration, UpdateTrigger};
+use crate::state_manager::{DeliveryResult, PushBatch, PushRegistration};
 use common::{
     BuildServer, IPC_CHANNEL_BUFFER, Inner, LONG_1Y_SLUMBER, Server,
     auth::BuildAccessToken,
@@ -31,12 +31,15 @@ use store::{
     ahash::{AHashMap, AHashSet},
     write::{Archive, ArchiveBytes, Archiver, BatchBuilder, now},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use trc::{AddContext, PushSubscriptionEvent, ServerEvent};
 use types::{collection::Collection, field::PrincipalField, id::Id};
 use utils::outbound::OutboundClient;
 
-pub fn spawn_push_manager(inner: Arc<Inner>) -> mpsc::Sender<Event> {
+pub fn spawn_push_manager(
+    inner: Arc<Inner>,
+    delivery_gate: watch::Receiver<usize>,
+) -> mpsc::Sender<Event> {
     let (push_tx_, mut push_rx) = mpsc::channel::<Event>(IPC_CHANNEL_BUFFER);
     let push_tx = push_tx_.clone();
     let (register_tx, mut register_rx) = mpsc::unbounded_channel::<PushEvent>();
@@ -58,7 +61,9 @@ pub fn spawn_push_manager(inner: Arc<Inner>) -> mpsc::Sender<Event> {
     tokio::spawn(async move {
         let mut push_servers: AHashMap<Id, PushRegistration> = AHashMap::default();
         let mut account_push_ids: AHashMap<u32, AHashSet<Id>> = AHashMap::default();
-        let mut last_verify: AHashMap<u32, (Instant, u32)> = AHashMap::default();
+        let mut dropped_owners = AHashSet::default();
+        let mut last_verify: AHashMap<u32, (Instant, u32, watch::Sender<bool>)> =
+            AHashMap::default();
         let mut pending_verify: AHashMap<u32, (Instant, Arc<PushSubscription>)> =
             AHashMap::default();
         let mut next_verify: Option<Instant> = None;
@@ -89,9 +94,14 @@ pub fn spawn_push_manager(inner: Arc<Inner>) -> mpsc::Sender<Event> {
                                 // Load push subscriptions for account
                                 let (subscriptions, member_account_ids) =
                                     match load_push_subscriptions(&server, account_id).await {
-                                        Ok(subscriptions) => subscriptions,
+                                        Ok(Some(subscriptions)) => subscriptions,
+                                        Ok(None) => {
+                                            dropped_owners.insert(account_id);
+                                            continue;
+                                        }
                                         Err(err) => {
                                             trc::error!(err.caused_by(trc::location!()));
+                                            dropped_owners.insert(account_id);
                                             continue;
                                         }
                                     };
@@ -162,12 +172,16 @@ pub fn spawn_push_manager(inner: Arc<Inner>) -> mpsc::Sender<Event> {
                             true
                         } else {
                             if subscription.expires > current_time {
-                                last_verify.insert(*account_id, (current_instant, subscription.id));
-                                send_verification(
+                                let active = send_verification(
                                     &push_client,
                                     subscription.clone(),
                                     &server,
                                     push_timeout,
+                                    delivery_gate.clone(),
+                                );
+                                last_verify.insert(
+                                    *account_id,
+                                    (current_instant, subscription.id, active),
                                 );
                             }
                             false
@@ -193,45 +207,66 @@ pub fn spawn_push_manager(inner: Arc<Inner>) -> mpsc::Sender<Event> {
 
             match event_or_timeout {
                 Ok(Some(event)) => match event {
-                    Event::Update { .. } | Event::AccessChangedAll => {
-                        let (update, owner_ids) = if let Event::Update {
-                            account_id,
-                            trigger,
-                        } = event
-                        {
-                            if !server.core.network.roles.push_notifications
-                                || (server.core.jmap.push_total_shards > 1
-                                    && account_id % server.core.jmap.push_total_shards
-                                        != server.registry().cluster_push_shard())
-                            {
-                                continue;
-                            }
-                            (Some((account_id, trigger)), Vec::new())
-                        } else {
-                            let mut owner_ids = push_servers
-                                .keys()
-                                .map(|id| id.document_id())
-                                .collect::<Vec<_>>();
-                            owner_ids.sort_unstable();
-                            owner_ids.dedup();
-                            (None, owner_ids)
+                    Event::Update { .. } | Event::AccessChanged { .. } => {
+                        let (owner_ids, subscription_update, revalidation) = match event {
+                            Event::Update { account_id } => (Some(vec![account_id]), true, None),
+                            Event::AccessChanged {
+                                account_ids,
+                                delivery_gate,
+                            } => (account_ids, false, Some(delivery_gate)),
+                            _ => unreachable!(),
                         };
-                        // Revalidate all loaded owners before dispatching another batch.
-                        for (account_id, trigger) in update.into_iter().chain(
-                            owner_ids
-                                .into_iter()
-                                .map(|id| (id, UpdateTrigger::AccessChange)),
-                        ) {
+                        let owner_ids = match owner_ids {
+                            Some(mut owner_ids) => {
+                                owner_ids.retain(|id| {
+                                    server.core.network.roles.push_notifications
+                                        && (server.core.jmap.push_total_shards <= 1
+                                            || id % server.core.jmap.push_total_shards
+                                                == server.registry().cluster_push_shard())
+                                });
+                                owner_ids
+                            }
+                            None => {
+                                let mut owner_ids = push_servers
+                                    .keys()
+                                    .map(|id| id.document_id())
+                                    .chain(dropped_owners.iter().copied())
+                                    .chain(pending_verify.keys().copied())
+                                    .chain(last_verify.iter().filter_map(
+                                        |(&id, (_, _, active))| {
+                                            (active.receiver_count() > 0).then_some(id)
+                                        },
+                                    ))
+                                    .collect::<Vec<_>>();
+                                owner_ids.sort_unstable();
+                                owner_ids.dedup();
+                                owner_ids
+                            }
+                        };
+                        for account_id in owner_ids {
                             // Load push subscriptions for account
                             let (subscriptions, member_account_ids) =
                                 match load_push_subscriptions(&server, account_id).await {
-                                    Ok(subscriptions) => subscriptions,
+                                    Ok(Some(subscriptions)) => {
+                                        dropped_owners.remove(&account_id);
+                                        subscriptions
+                                    }
+                                    Ok(None) => {
+                                        dropped_owners.insert(account_id);
+                                        (PushSubscriptions::default(), Vec::new())
+                                    }
                                     Err(err) => {
                                         trc::error!(err.caused_by(trc::location!()));
                                         // Do not keep registrations whose authorization cannot be loaded.
+                                        dropped_owners.insert(account_id);
                                         (PushSubscriptions::default(), Vec::new())
                                     }
                                 };
+                            if member_account_ids.is_empty()
+                                && let Some((_, _, active)) = last_verify.get(&account_id)
+                            {
+                                active.send_replace(false);
+                            }
                             // Reload only subscriptions owned by this account, not other owners
                             // who receive notifications for it through group membership.
                             let mut remove_push_ids = account_push_ids
@@ -302,7 +337,7 @@ pub fn spawn_push_manager(inner: Arc<Inner>) -> mpsc::Sender<Event> {
                                             });
                                         }
                                     }
-                                } else if trigger == UpdateTrigger::Subscription {
+                                } else if subscription_update {
                                     match &newest_unverified {
                                         Some(existing) if existing.id >= subscription.id => {}
                                         _ => newest_unverified = Some(subscription),
@@ -320,24 +355,28 @@ pub fn spawn_push_manager(inner: Arc<Inner>) -> mpsc::Sender<Event> {
 
                                 match last_verify
                                     .get(&account_id)
-                                    .map(|(verified_at, verified_id)| {
+                                    .map(|(verified_at, verified_id, _)| {
                                         (*verified_at + push_verify_timeout, *verified_id)
                                     })
                                     .filter(|(verify_due, _)| *verify_due >= current_time)
                                 {
                                     None => {
-                                        last_verify.retain(|_, (verified_at, _)| {
+                                        last_verify.retain(|_, (verified_at, _, _)| {
                                             current_time.duration_since(*verified_at)
                                                 <= push_verify_timeout
                                         });
-                                        last_verify
-                                            .insert(account_id, (current_time, subscription.id));
                                         pending_verify.remove(&account_id);
-                                        send_verification(
+                                        let subscription_id = subscription.id;
+                                        let active = send_verification(
                                             &push_client,
                                             subscription,
                                             &server,
                                             push_timeout,
+                                            delivery_gate.clone(),
+                                        );
+                                        last_verify.insert(
+                                            account_id,
+                                            (current_time, subscription_id, active),
                                         );
                                     }
                                     Some((_, verified_id)) if verified_id == subscription.id => {
@@ -366,9 +405,7 @@ pub fn spawn_push_manager(inner: Arc<Inner>) -> mpsc::Sender<Event> {
                                             .insert(account_id, (verify_due, subscription));
                                     }
                                 }
-                            } else if trigger == UpdateTrigger::Subscription
-                                || member_account_ids.is_empty()
-                            {
+                            } else if subscription_update || member_account_ids.is_empty() {
                                 pending_verify.remove(&account_id);
                             }
 
@@ -409,6 +446,9 @@ pub fn spawn_push_manager(inner: Arc<Inner>) -> mpsc::Sender<Event> {
                                     CausedBy = trc::location!()
                                 );
                             }
+                        }
+                        if let Some(delivery_gate) = revalidation {
+                            delivery_gate.send_modify(|pending| *pending -= 1);
                         }
                     }
                     Event::Push { notification } => {
@@ -456,6 +496,7 @@ pub fn spawn_push_manager(inner: Arc<Inner>) -> mpsc::Sender<Event> {
                                                     push_tx.clone(),
                                                     push_timeout,
                                                     server.clone(),
+                                                    delivery_gate.clone(),
                                                 );
                                                 retry_ids.remove(id);
                                             } else {
@@ -496,6 +537,8 @@ pub fn spawn_push_manager(inner: Arc<Inner>) -> mpsc::Sender<Event> {
                     Event::Reset => {
                         push_servers.clear();
                         account_push_ids.clear();
+                        dropped_owners.clear();
+                        last_verify.clear();
                         pending_verify.clear();
                         next_verify = None;
                     }
@@ -568,6 +611,7 @@ pub fn spawn_push_manager(inner: Arc<Inner>) -> mpsc::Sender<Event> {
                                 push_tx.clone(),
                                 push_timeout,
                                 server.clone(),
+                                delivery_gate.clone(),
                             );
                         } else {
                             trc::event!(
@@ -606,29 +650,38 @@ fn send_verification(
     subscription: Arc<PushSubscription>,
     server: &Server,
     push_timeout: Duration,
-) {
+    mut delivery_gate: watch::Receiver<usize>,
+) -> watch::Sender<bool> {
     let core = server.core.clone();
     let push_client = push_client.clone();
+    let (active, authorized) = watch::channel(true);
     tokio::spawn(async move {
-        http_request(
-            &push_client,
-            &subscription,
-            format!(
-                concat!(
-                    "{{\"@type\":\"PushVerification\",",
-                    "\"pushSubscriptionId\":\"{}\",",
-                    "\"verificationCode\":\"{}\"}}"
-                ),
-                Id::from(subscription.id),
-                subscription.verification_code
+        guarded_post(&mut delivery_gate, async {
+            if !*authorized.borrow() || authorized.has_changed().is_err() {
+                return PushOutcome::Done;
+            }
+            http_request(
+                &push_client,
+                &subscription,
+                format!(
+                    concat!(
+                        "{{\"@type\":\"PushVerification\",",
+                        "\"pushSubscriptionId\":\"{}\",",
+                        "\"verificationCode\":\"{}\"}}"
+                    ),
+                    Id::from(subscription.id),
+                    subscription.verification_code
+                )
+                .into_bytes(),
+                push_timeout,
+                core.jmap.vapid.as_ref(),
+                Urgency::Normal,
             )
-            .into_bytes(),
-            push_timeout,
-            core.jmap.vapid.as_ref(),
-            Urgency::Normal,
-        )
+            .await
+        })
         .await;
     });
+    active
 }
 
 pub(crate) async fn destroy_push_subscription(
@@ -718,7 +771,7 @@ pub(crate) async fn destroy_push_subscription(
 async fn load_push_subscriptions(
     server: &Server,
     account_id: u32,
-) -> trc::Result<(PushSubscriptions, Vec<u32>)> {
+) -> trc::Result<Option<(PushSubscriptions, Vec<u32>)>> {
     if let Some(push_subscriptions) = server
         .store()
         .get_value::<Archive<ArchiveBytes>>(ValueKey::property(
@@ -735,14 +788,14 @@ async fn load_push_subscriptions(
             .caused_by(trc::location!())?
             .build();
         if !access_token.has_permission(Permission::Authenticate) {
-            return Ok((PushSubscriptions::default(), Vec::new()));
+            return Ok(None);
         }
         let account = server
             .registry()
             .get_fresh(ObjectId::new(ObjectType::Account, account_id.into()))
             .await?;
         let Some(account) = account else {
-            return Ok((PushSubscriptions::default(), Vec::new()));
+            return Ok(None);
         };
         if let Account::User(account) = Account::from(account)
             && let Some(issuer) = account.oidc_issuer
@@ -753,7 +806,7 @@ async fn load_push_subscriptions(
                 .and_then(|directory| directory.oidc_discovery_document())
                 .is_some_and(|discovery| discovery.document.issuer == issuer)
         {
-            return Ok((PushSubscriptions::default(), Vec::new()));
+            return Ok(None);
         }
         #[cfg(not(feature = "enterprise"))]
         if let Some(domain_id) = access_token.domain_id()
@@ -763,7 +816,7 @@ async fn load_push_subscriptions(
                 .await?
                 .is_some_and(|domain| Domain::from(domain).enable)
         {
-            return Ok((PushSubscriptions::default(), Vec::new()));
+            return Ok(None);
         }
 
         let mut push_subscriptions = push_subscriptions
@@ -774,8 +827,11 @@ async fn load_push_subscriptions(
                 subscription.email_push.clear();
             }
         }
-        Ok((push_subscriptions, access_token.member_ids().collect()))
+        Ok(Some((
+            push_subscriptions,
+            access_token.member_ids().collect(),
+        )))
     } else {
-        Ok((PushSubscriptions::default(), Vec::new()))
+        Ok(Some((PushSubscriptions::default(), Vec::new())))
     }
 }
