@@ -988,12 +988,13 @@ impl CalendarEventSet for Server {
                 }
             } else if is_per_user_change {
                 // Copying user data onto the stored event would drop overrides that only the
-                // update creates; such an update keeps the new event, as on creation.
+                // update creates; such an update keeps the new event, as on creation. Either way
+                // the change is per-user only and has no scheduling effect.
                 let mut event = previous_event.clone();
                 if event.copy_user_data(&new_content.data.event).is_empty() {
                     new_content.data.event = event;
-                    is_user_data_only = !is_metadata_changed;
                 }
+                is_user_data_only = !is_metadata_changed;
             }
 
             // Assign an organizer when participants were added to an event that had none
@@ -1005,6 +1006,7 @@ impl CalendarEventSet for Server {
                         itip_assign_organizer(&mut new_content.data.event, organizer_address)
                     });
             let has_scheduling_changes = !is_user_data_only
+                && !is_per_user_change
                 && new_content
                     .data
                     .event
