@@ -261,13 +261,15 @@ class Replace(unittest.TestCase):
         return observe, inbox
 
     def _with_attendee(self, cand, org, bob):
+        # CE speaks JSCalendar-bis: ORGANIZER comes only from the event's organizerCalendarAddress and each
+        # ATTENDEE from the participant's calendarAddress. The RFC 8984 replyTo/sendTo/email form is accepted
+        # but carries no scheduling information, so no iTIP message would ever be built from it.
+        cand["organizerCalendarAddress"] = "mailto:" + org
         cand["participants"] = {
-            "o": {"@type": "Participant", "name": "org", "email": org, "roles": {"owner": True},
-                  "sendTo": {"imip": "mailto:" + org}, "participationStatus": "accepted"},
-            "a": {"@type": "Participant", "name": "att", "email": bob, "roles": {"attendee": True},
-                  "sendTo": {"imip": "mailto:" + bob}, "participationStatus": "needs-action",
-                  "expectReply": True}}
-        cand["replyTo"] = {"imip": "mailto:" + org}
+            "o": {"@type": "Participant", "name": "org", "calendarAddress": "mailto:" + org,
+                  "roles": {"owner": True, "attendee": True}, "participationStatus": "accepted"},
+            "a": {"@type": "Participant", "name": "att", "calendarAddress": "mailto:" + bob,
+                  "roles": {"attendee": True}, "participationStatus": "needs-action", "expectReply": True}}
         return cand
 
     def test_r9_aborted_unit_has_no_alarm_or_scheduling_effect(self):
