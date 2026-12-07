@@ -293,12 +293,16 @@ class Replace(unittest.TestCase):
                                                     "create": {"c": ctl}})
         self.assertEqual((name, "c" in res.get("created", {})), ("CalendarEvent/set", True), res)
 
-        def delivered():
+        def channels():
             n, in_cal = observe(ctl_uid)
-            return in_cal or (n is not None and n0 is not None and n > n0)
-        if not lib.wait_for(delivered, 30, 1.0):
-            self.skipTest("internal iTIP not observable (inbox=%s): no delivery to the local attendee after a "
-                          "successful unit" % inbox)
+            return {"inbox": n is not None and n0 is not None and n > n0, "calendar": in_cal}
+        proven = lib.wait_for(lambda: any(channels().values()) and channels(), 30, 1.0)
+        if not proven:
+            self.skipTest("internal iTIP not observable (inbox=%s, initial count=%s): no channel showed delivery "
+                          "to the local attendee after a successful unit" % (inbox, n0))
+        proven = channels()
+        print("\nr9 control: delivery observed via", {k: v for k, v in proven.items()},
+              "-> asserting only on", [k for k, v in proven.items() if v])
 
         # aborted unit
         hook = Receiver()
@@ -317,8 +321,14 @@ class Replace(unittest.TestCase):
             self.assertEqual(res["notCreated"]["c"]["type"], NOT_APPLIED)
             self.assertFalse(hook.wait(1, 100), "alarm fired for an aborted unit: %r" % hook.bodies())
             n_after, in_cal = observe(f.u["C"])
-            self.assertFalse(in_cal, "aborted unit's candidate reached the attendee's calendar")
-            self.assertEqual(n_after, n_before, "aborted unit delivered an iTIP message to the attendee inbox")
+            if proven["calendar"]:
+                self.assertFalse(in_cal, "aborted unit's candidate reached the attendee's calendar")
+            else:
+                print("r9: attendee calendar channel not observed (control showed nothing there); not asserted")
+            if proven["inbox"]:
+                self.assertEqual(n_after, n_before, "aborted unit delivered an iTIP message to the attendee inbox")
+            else:
+                print("r9: attendee inbox channel not observed (count None or no increase in control); not asserted")
             self.assert_unchanged(before)
         finally:
             hook.close()
