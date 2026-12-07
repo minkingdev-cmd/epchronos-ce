@@ -147,6 +147,7 @@ impl Server {
                     coordinator: storage.coordinator.clone(),
                     directory: directory.default_directory,
                     directories: directory.directories,
+                    auth_config: directory.auth_config,
                 };
 
                 // Parse tracers
@@ -238,11 +239,9 @@ fn reload_preserves_authorisation(old: &Core, new: &Core) -> bool {
     let same_roles = |old: &[Id], new: &[Id]| {
         old.iter().all(|id| new.contains(id)) && new.iter().all(|id| old.contains(id))
     };
-    // CE only uses the default directory for authentication. Configured
-    // directory backends do not expose comparable authentication settings.
+    // CE only uses the default directory for authentication.
     !cfg!(feature = "enterprise")
-        && old.storage.directory.is_none()
-        && new.storage.directory.is_none()
+        && old.storage.auth_config == new.storage.auth_config
         && old.storage.data.is_same(&new.storage.data)
         && old.oauth.oauth_key == new.oauth.oauth_key
         && same_roles(

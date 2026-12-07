@@ -18,9 +18,16 @@ use store::registry::bootstrap::Bootstrap;
 impl Directories {
     pub async fn build(bp: &mut Bootstrap) -> Self {
         let mut directories = HashMap::default();
+        let auth = bp.setting_infallible::<Authentication>().await;
+        let default_directory_key = auth.directory_id.map(|id| id.document_id());
+        let mut default_directory_config = None;
 
         for directory in bp.list_infallible::<structs::Directory>().await {
             let id = directory.id;
+            let key = id.id().document_id();
+            if Some(key) == default_directory_key {
+                default_directory_config = Some(directory.object.clone());
+            }
             let directory_type = directory.object.object_type();
             let result = match directory.object {
                 structs::Directory::Ldap(directory) => LdapDirectory::open(directory).await,
@@ -37,12 +44,11 @@ impl Directories {
                     Directory::Unavailable(UnavailableDirectory::new(directory_type, err))
                 }
             };
-            directories.insert(id.id().id() as u32, Arc::new(directory));
+            directories.insert(key, Arc::new(directory));
         }
 
-        let auth = bp.setting_infallible::<Authentication>().await;
         let default_directory = if let Some(directory_id) = auth.directory_id {
-            match directories.get(&(directory_id.id() as u32)) {
+            match directories.get(&directory_id.document_id()) {
                 Some(default_directory) => default_directory.clone().into(),
                 None => {
                     bp.build_error(
@@ -59,6 +65,7 @@ impl Directories {
         Directories {
             default_directory,
             directories,
+            auth_config: (auth, default_directory_config),
         }
     }
 }

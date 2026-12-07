@@ -10,7 +10,10 @@ use crate::backend::oidc::OpenIdDirectory;
 use backend::{ldap::LdapDirectory, sql::SqlDirectory};
 use deadpool::managed::PoolError;
 use ldap3::LdapError;
-use registry::schema::enums::DirectoryType;
+use registry::schema::{
+    enums::DirectoryType,
+    structs::{Authentication, Directory as DirectoryConfig},
+};
 use std::{collections::HashMap, fmt::Debug, sync::Arc};
 
 pub mod backend;
@@ -85,10 +88,21 @@ pub struct Group {
     pub description: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Directories {
     pub default_directory: Option<Arc<Directory>>,
     pub directories: HashMap<u32, Arc<Directory>, nohash_hasher::BuildNoHashHasher<u32>>,
+    pub auth_config: (Authentication, Option<DirectoryConfig>),
+}
+
+impl Debug for Directories {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The retained directory config can contain credentials.
+        f.debug_struct("Directories")
+            .field("default_directory", &self.default_directory)
+            .field("directories", &self.directories)
+            .finish()
+    }
 }
 
 impl Debug for Directory {
