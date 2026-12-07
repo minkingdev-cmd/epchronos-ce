@@ -20,12 +20,14 @@ use std::{collections::hash_map::Entry, sync::LazyLock};
 
 const MAX_AGE: u64 = 120;
 const FUTURE_SKEW: u64 = 10;
+const MAX_JTI_LEN: usize = 256;
+const MAX_REPLAYS_PER_KEY: usize = 8192;
 
 static REPLAYS: LazyLock<Mutex<ReplayCache>> = LazyLock::new(Mutex::default);
 
 #[derive(Default)]
 struct ReplayCache {
-    live: AHashMap<(String, String), u64>,
+    live: AHashMap<String, AHashMap<[u8; 32], u64>>,
     swept_at: u64,
 }
 
@@ -109,6 +111,7 @@ impl Proof {
             .ok()?
             .claims;
         if jti.is_empty()
+            || jti.len() > MAX_JTI_LEN
             || htm != method
             || !matches_target(&htu, public_url, path)
             || ath != token_hash(token)
@@ -143,7 +146,10 @@ impl ReplayCache {
     // must stay until the last second in which the proof can be accepted.
     fn insert(&mut self, proof: Proof, now: u64) -> bool {
         if now > self.swept_at {
-            self.live.retain(|_, expires| *expires >= now);
+            self.live.retain(|_, entries| {
+                entries.retain(|_, expires| *expires >= now);
+                !entries.is_empty()
+            });
             self.swept_at = now;
         }
 
@@ -153,7 +159,18 @@ impl ReplayCache {
             return false;
         }
 
-        match self.live.entry((proof.jkt, proof.jti)) {
+        let mut digest = digest::Context::new(&digest::SHA256);
+        digest.update(proof.jkt.as_bytes());
+        digest.update(&[0]);
+        digest.update(proof.jti.as_bytes());
+        let mut key = [0; 32];
+        key.copy_from_slice(digest.finish().as_ref());
+
+        let entries = self.live.entry(proof.jkt).or_default();
+        if entries.len() >= MAX_REPLAYS_PER_KEY {
+            return false;
+        }
+        match entries.entry(key) {
             Entry::Vacant(entry) => {
                 entry.insert(expires);
                 true
@@ -341,6 +358,38 @@ mod tests {
         assert!(!replay.insert(fixture.verify(STARTED).unwrap(), NOW + 131));
         assert!(replay.live.is_empty());
         assert!(!replay.insert(fixture.verify(STARTED).unwrap(), NOW + 130));
+    }
+
+    #[test]
+    fn limits_jti_length_in_bytes() {
+        let mut fixture = Fixture::new();
+        for (jti, accepted) in [
+            (String::new(), false),
+            ("é".repeat(128), true),
+            (format!("{}a", "é".repeat(128)), false),
+        ] {
+            fixture.claims["jti"] = json!(jti);
+            assert_eq!(fixture.verify(STARTED).is_some(), accepted);
+        }
+    }
+
+    #[test]
+    fn replay_limit_is_per_key_and_releases_after_expiry() {
+        let mut replay = ReplayCache::default();
+        let proof = |jkt: &str, jti: usize, iat| Proof {
+            jkt: jkt.to_string(),
+            jti: jti.to_string(),
+            iat,
+        };
+        for jti in 0..8192 {
+            assert!(replay.insert(proof("first", jti, NOW), NOW));
+        }
+        assert!(!replay.insert(proof("first", 8192, NOW), NOW));
+        assert!(replay.insert(proof("second", 0, NOW), NOW));
+
+        let expires = NOW + MAX_AGE;
+        assert!(!replay.insert(proof("first", 8192, expires), expires));
+        assert!(replay.insert(proof("first", 8192, expires + 1), expires + 1));
     }
 
     #[test]

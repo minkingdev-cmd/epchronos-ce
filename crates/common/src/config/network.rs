@@ -32,7 +32,7 @@ use utils::{map::vec_map::VecMap, memory::available_memory};
 const BUFFERED_MEMORY_SHARE: u64 = 4;
 const FALLBACK_BUFFERED_MEMORY: u64 = 1024 * 1024 * 1024;
 pub const CORS_ALLOW_HEADERS: &str =
-    "Authorization, Content-Type, Accept, X-Requested-With, Cache-Control";
+    "Authorization, Content-Type, Accept, X-Requested-With, Cache-Control, DPoP";
 pub const CORS_ALLOW_METHODS: &str = "POST, GET, PATCH, PUT, DELETE, HEAD, OPTIONS";
 
 #[derive(Clone)]
