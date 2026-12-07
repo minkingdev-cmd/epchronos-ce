@@ -42,8 +42,8 @@ class Calendar(unittest.TestCase):
         acct = account_id(tok)
         cal = new_calendar(tok, acct)
         u = uid()
-        r = set_events(tok, acct, create={"e": event(u, "series", "2027-03-01T08:00:00", cal, recurrenceRules=[{
-            "@type": "RecurrenceRule", "frequency": "weekly", "count": 6}])})
+        r = set_events(tok, acct, create={"e": event(u, "series", "2027-03-01T08:00:00", cal, recurrenceRule={
+            "@type": "RecurrenceRule", "frequency": "weekly", "count": 6})})
         eid = r["created"]["e"]["id"]
         r = set_events(tok, acct, update={eid: {
             "recurrenceOverrides/2027-03-08T08:00:00": {"title": "moved", "start": "2027-03-08T09:00:00"},

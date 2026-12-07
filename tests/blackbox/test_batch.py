@@ -33,12 +33,12 @@ class Batch(unittest.TestCase):
         acct = account_id(tok)
         cal = new_calendar(tok, acct)
         u = {n: uid() for n in "ABCDEF"}
-        weekly = [{"@type": "RecurrenceRule", "frequency": "weekly", "count": 6}]
+        weekly = {"@type": "RecurrenceRule", "frequency": "weekly", "count": 6}
         events = {  # candidate slot: 2027-03-10 (Wed) 10:00-11:00 Europe/Berlin = 09:00-10:00Z
             "A": event(u["A"], "overlaps", "2027-03-10T09:00:00", cal, duration="PT90M"),
             "B": event(u["B"], "starts at slot end", "2027-03-10T11:00:00", cal),
-            "C": event(u["C"], "weekly overlaps", "2027-03-03T10:30:00", cal, recurrenceRules=weekly),
-            "D": event(u["D"], "weekly later", "2027-03-03T12:00:00", cal, recurrenceRules=weekly),
+            "C": event(u["C"], "weekly overlaps", "2027-03-03T10:30:00", cal, recurrenceRule=weekly),
+            "D": event(u["D"], "weekly later", "2027-03-03T12:00:00", cal, recurrenceRule=weekly),
             "E": event(u["E"], "other day", "2027-03-11T10:00:00", cal),
             "F": event(u["F"], "ends at slot start", "2027-03-10T08:30:00", cal, duration="PT90M"),
         }

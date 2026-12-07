@@ -152,9 +152,9 @@ def lessons(cal_id, prefix):
         first = SEM_START + timedelta(days=i % 5 + (7 if i % 3 == 2 else 0))
         start = "%sT%02d:00:00" % (first, 8 + i % 8)
         u = "%s-%02d" % (prefix, i)
-        events[u] = event(u, "lesson %d" % i, start, cal_id, recurrenceRules=[{
+        events[u] = event(u, "lesson %d" % i, start, cal_id, recurrenceRule={
             "@type": "RecurrenceRule", "frequency": "weekly", "interval": interval,
-            "until": "%sT23:59:59" % SEM_END}])
+            "until": "%sT23:59:59" % SEM_END})
         expected[u] = ["%sT%s" % (first + timedelta(days=7 * interval * k), start[11:])
                        for k in range(100) if first + timedelta(days=7 * interval * k) <= SEM_END]
     return events, expected
