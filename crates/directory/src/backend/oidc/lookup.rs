@@ -227,6 +227,15 @@ impl OpenIdDirectory {
                 "Introspected token is not an access token".to_string(),
             ));
         }
+        if self.config.claim_tenant.is_none()
+            && let Some(issuer) = claims.get("iss").and_then(Value::as_str)
+            && !self.accepts_issuer(issuer)
+        {
+            return Err(OidcError::TokenValidation(format!(
+                "Introspected token was issued by '{issuer}'"
+            )));
+        }
+
         self.check_audience(&claims, ctx)?;
         let access = self.token_access(client_claim(&claims)?, token_scopes(&claims), ctx)?;
         let expires_at = claims.get("exp").and_then(Value::as_u64);
@@ -242,27 +251,30 @@ impl OpenIdDirectory {
         ctx: &TokenContext<'_>,
         jwt: Option<&str>,
     ) -> Result<ExternalToken, OidcError> {
-        // Only use an issuer from authenticated claims, before UserInfo enrichment.
-        let issuer = match claims.get("iss") {
-            Some(Value::String(issuer)) if self.accepts_issuer(issuer) => issuer.clone(),
-            None if jwt.is_none() => self.discovery.document.issuer.clone(),
-            _ => return Err(OidcError::TokenValidation("Invalid token issuer".into())),
-        };
         // Bind the identity before supplementing JWT profile claims with UserInfo.
-        let (username, tenant, missing_username) = if let Some(claim) =
-            self.config.claim_tenant.as_deref()
-        {
-            let (username, domain, binding) =
-                resolve_tenant_identity(&claims, &self.config.claim_username, claim, ctx.registry)
-                    .await?;
-            (Ok(username), Some((domain, binding)), false)
-        } else {
-            (
-                self.resolve_username(&claims),
-                None,
-                is_claim_missing(&claims, Some(&self.config.claim_username)),
-            )
-        };
+        let (username, tenant, missing_username) =
+            if let Some(claim) = self.config.claim_tenant.as_deref() {
+                let issuer = match claims.get("iss") {
+                    Some(Value::String(issuer)) if self.accepts_issuer(issuer) => issuer.clone(),
+                    None if jwt.is_none() => self.discovery.document.issuer.clone(),
+                    _ => return Err(OidcError::TokenValidation("Invalid token issuer".into())),
+                };
+                let (username, domain, binding) = resolve_tenant_identity(
+                    &claims,
+                    &self.config.claim_username,
+                    claim,
+                    ctx.registry,
+                    issuer,
+                )
+                .await?;
+                (Ok(username), Some((domain, binding)), false)
+            } else {
+                (
+                    self.resolve_username(&claims),
+                    None,
+                    is_claim_missing(&claims, Some(&self.config.claim_username)),
+                )
+            };
         let username = if let Some(token) = jwt
             && (username.is_err()
                 || missing_username
@@ -298,7 +310,6 @@ impl OpenIdDirectory {
             None => (self.build_unbound_account(username, &claims), None),
         };
         Ok(ExternalToken {
-            issuer,
             account,
             tenant_binding,
             access,
@@ -486,6 +497,7 @@ async fn resolve_tenant_identity(
     username_claim: &str,
     tenant_claim: &str,
     registry: &RegistryStore,
+    issuer: String,
 ) -> Result<(String, String, TenantBinding), OidcError> {
     let local_part = claims
         .get(username_claim)
@@ -524,6 +536,7 @@ async fn resolve_tenant_identity(
         TenantBinding {
             domain_id: id,
             value: binding.into_owned(),
+            issuer,
         },
     ))
 }
@@ -761,12 +774,12 @@ mod tenant_identity_tests {
                 .build_token(claims.clone(), access, None, &ctx, jwt)
                 .await
                 .unwrap();
-            assert_eq!(token.issuer, "https://idp.example");
             assert_eq!(token.account.email, "subject@tenant-a.example");
             assert_eq!(token.account.groups.unwrap(), ["group@tenant-a.example"]);
             let binding = token.tenant_binding.unwrap();
             assert_eq!(binding.domain_id, ObjectId::new(ObjectType::Domain, id));
             assert_eq!(binding.value, "1001");
+            assert_eq!(binding.issuer, "https://idp.example");
 
             for mut claims in [
                 json!({"sub": "subject", "tenant": "wrong", "email": "other@elsewhere.example"}),
@@ -789,18 +802,18 @@ mod tenant_identity_tests {
         }
 
         directory.config.claim_tenant = None;
-        let token = directory
-            .build_token(
-                json!({"email": "other@elsewhere.example"}),
-                access,
-                None,
-                &ctx,
-                None,
-            )
-            .await
-            .unwrap();
-        assert_eq!(token.account.email, "other@elsewhere.example");
-        assert!(token.tenant_binding.is_none());
+        for claims in [
+            json!({"email": "other@elsewhere.example"}),
+            json!({"email": "other@elsewhere.example", "iss": "https://other-idp.example"}),
+            json!({"email": "other@elsewhere.example", "iss": null}),
+        ] {
+            let token = directory
+                .build_token(claims, access, None, &ctx, None)
+                .await
+                .unwrap();
+            assert_eq!(token.account.email, "other@elsewhere.example");
+            assert!(token.tenant_binding.is_none());
+        }
     }
 
     #[tokio::test]
@@ -819,6 +832,7 @@ mod tenant_identity_tests {
                 "sub",
                 "tenant",
                 &registry,
+                "https://idp.example".into(),
             )
             .await
         };
@@ -922,7 +936,14 @@ mod tenant_identity_tests {
         ] {
             assert!(
                 matches!(
-                    resolve_tenant_identity(&claims, "sub", "tenant", &registry).await,
+                    resolve_tenant_identity(
+                        &claims,
+                        "sub",
+                        "tenant",
+                        &registry,
+                        "https://idp.example".into(),
+                    )
+                    .await,
                     Err(OidcError::AuthorizationFailed(reason)) if reason == "Missing or invalid tenant claim"
                 ),
                 "{claims}"
@@ -941,7 +962,14 @@ mod tenant_identity_tests {
         ] {
             assert!(
                 matches!(
-                    resolve_tenant_identity(&claims, "login", "tenant", &registry).await,
+                    resolve_tenant_identity(
+                        &claims,
+                        "login",
+                        "tenant",
+                        &registry,
+                        "https://idp.example".into(),
+                    )
+                    .await,
                     Err(OidcError::AuthorizationFailed(reason)) if reason == "Missing or invalid username claim"
                 ),
                 "{claims}"

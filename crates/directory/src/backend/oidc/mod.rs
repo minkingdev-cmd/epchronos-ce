@@ -272,7 +272,6 @@ pub struct TokenContext<'x> {
 }
 
 pub struct ExternalToken {
-    pub issuer: String,
     pub account: Account,
     pub tenant_binding: Option<TenantBinding>,
     pub access: TokenAccess,
@@ -282,6 +281,7 @@ pub struct ExternalToken {
 pub struct TenantBinding {
     pub domain_id: ObjectId,
     pub value: String,
+    pub issuer: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

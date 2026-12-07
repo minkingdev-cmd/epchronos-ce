@@ -38,17 +38,17 @@ impl Server {
         &self,
         account: directory::Account,
     ) -> trc::Result<AccountWithId> {
-        self.synchronize_directory_account(account, None, None)
+        self.synchronize_directory_account(account, None, false)
             .await
     }
 
     pub(crate) async fn synchronize_directory_account(
         &self,
         account: directory::Account,
-        oidc_issuer: Option<&str>,
         tenant_binding: Option<&TenantBinding>,
+        external_oidc: bool,
     ) -> trc::Result<AccountWithId> {
-        Box::pin(self.sync_account(account, oidc_issuer, tenant_binding)).await
+        Box::pin(self.sync_account(account, tenant_binding, external_oidc)).await
     }
 
     pub async fn synchronize_group(&self, group: directory::Group) -> trc::Result<u32> {
@@ -58,8 +58,8 @@ impl Server {
     async fn sync_account(
         &self,
         account: directory::Account,
-        oidc_issuer: Option<&str>,
         tenant_binding: Option<&TenantBinding>,
+        external_oidc: bool,
     ) -> trc::Result<AccountWithId> {
         let (local, domain) = self.validate_address(&account.email).await?;
         let account_id = self
@@ -106,12 +106,12 @@ impl Server {
                         .details("OIDC identity does not match a primary user account"));
                 }
                 // An unstamped account cannot establish ownership on first use.
-                if let Some(issuer) = oidc_issuer
+                if let Some(binding) = tenant_binding
                     && !matches!(
                         &current_account.inner,
                         ObjectInner::Account(current)
                             if matches!(current.as_ref(), Account::User(user)
-                                if user.oidc_issuer.as_deref() == Some(issuer))
+                                if user.oidc_issuer.as_deref() == Some(binding.issuer.as_str()))
                     )
                 {
                     return Err(trc::AuthEvent::Failed
@@ -226,7 +226,7 @@ impl Server {
                         updated_account.member_group_ids = member_group_ids.into();
                     }
                     let updated_account = Object::from(Account::User(updated_account));
-                    if oidc_issuer.is_some() {
+                    if external_oidc {
                         self.assert_authentication_core_current()?;
                     }
                     match self
@@ -322,7 +322,7 @@ impl Server {
                     created_at: UTCDateTime::now(),
                     description: account.description,
                     member_group_ids: member_group_ids.into(),
-                    oidc_issuer: oidc_issuer.map(str::to_owned),
+                    oidc_issuer: tenant_binding.map(|binding| binding.issuer.clone()),
                     // SPDX-SnippetBegin
                     // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
                     // SPDX-License-Identifier: LicenseRef-SEL
@@ -340,7 +340,7 @@ impl Server {
                     ..Default::default()
                 }));
 
-                if oidc_issuer.is_some() {
+                if external_oidc {
                     self.assert_authentication_core_current()?;
                 }
                 match self

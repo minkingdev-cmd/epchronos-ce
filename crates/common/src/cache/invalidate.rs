@@ -274,7 +274,7 @@ impl CacheInvalidationBuilder {
                     self.invalidate(CacheInvalidation::DomainNegative);
                 }
 
-                if current.tenant_binding != new.tenant_binding || (current.enable && !new.enable) {
+                if current.tenant_binding != new.tenant_binding || current.enable != new.enable {
                     self.domain_access_tokens.insert(id);
                 }
 

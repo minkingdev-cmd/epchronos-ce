@@ -275,7 +275,7 @@ impl Server {
             self.assert_account_directory(&directory_account.email, directory)
                 .await?;
             is_alias_login = directory_account.email != auth_as_address;
-            self.build_directory_token(directory_account, None, None, req.remote_ip)
+            self.build_directory_token(directory_account, None, req.remote_ip, false)
                 .await
         } else if let Some(account_id) =
             self.account_id_from_parts(auth_as_local, domain.id).await?
@@ -442,9 +442,9 @@ impl Server {
                     let access_token = self
                         .build_directory_token(
                             external.account,
-                            Some(&external.issuer),
                             external.tenant_binding.as_ref(),
                             req.remote_ip,
+                            true,
                         )
                         .await?;
                     // An in-flight login must not repopulate the cache under an old binding.
@@ -715,12 +715,12 @@ impl Server {
     async fn build_directory_token(
         &self,
         account: directory::Account,
-        oidc_issuer: Option<&str>,
         tenant_binding: Option<&TenantBinding>,
         remote_ip: IpAddr,
+        external_oidc: bool,
     ) -> trc::Result<AccessToken> {
         let account = self
-            .synchronize_directory_account(account, oidc_issuer, tenant_binding)
+            .synchronize_directory_account(account, tenant_binding, external_oidc)
             .await?;
         // Read registry authorization under the cache guard, not from the login snapshot.
         self.access_token(account.id)
