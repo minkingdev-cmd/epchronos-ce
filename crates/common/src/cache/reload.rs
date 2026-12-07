@@ -167,7 +167,8 @@ impl Server {
 
                         if bootstrap.errors.is_empty() {
                             {
-                                let _change = self.inner.cache.grant_revocations.begin_change();
+                                let _change =
+                                    self.inner.cache.grant_revocations.begin_change().await;
                                 self.inner.shared_core.store(core.into());
                                 self.invalidate_local_auth_caches();
                             }

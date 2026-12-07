@@ -112,6 +112,14 @@ async fn registry_object_set(
     let server = set.server;
     let access_token = set.access_token;
     let object_type = set.object_type;
+    let authorisation_write = matches!(
+        object_type,
+        ObjectType::Account
+            | ObjectType::Domain
+            | ObjectType::Role
+            | ObjectType::Directory
+            | ObjectType::Authentication
+    );
     let object_flags = object_type.flags();
     let is_singleton = (object_flags & OBJ_SINGLETON) != 0;
     let has_account_id = (object_flags & OBJ_FILTER_ACCOUNT) != 0;
@@ -573,40 +581,28 @@ async fn registry_object_set(
         }
 
         // Save object
-        let result = match &modification {
+        let write = match &modification {
             Modification::Create { client_id, object } => {
                 if let Some(object) = object {
                     if object.inner != new_object.inner {
-                        server
-                            .registry()
-                            .write(RegistryWrite::update(Id::singleton(), &new_object, object))
-                            .await?
+                        RegistryWrite::update(Id::singleton(), &new_object, object)
                     } else {
                         set.response.created(client_id.to_string(), Id::singleton());
                         continue;
                     }
                 } else {
-                    server
-                        .registry()
-                        .write(RegistryWrite::Insert {
-                            object: &new_object,
-                            id: response.id,
-                        })
-                        .await?
+                    RegistryWrite::Insert {
+                        object: &new_object,
+                        id: response.id,
+                    }
                 }
             }
             Modification::Update { id, object } => {
                 if object.inner != new_object.inner {
                     if !(is_singleton && object.revision == 0) {
-                        server
-                            .registry()
-                            .write(RegistryWrite::update(*id, &new_object, object))
-                            .await?
+                        RegistryWrite::update(*id, &new_object, object)
                     } else {
-                        server
-                            .registry()
-                            .write(RegistryWrite::insert(&new_object))
-                            .await?
+                        RegistryWrite::insert(&new_object)
                     }
                 } else {
                     set.response.updated.append(*id, None);
@@ -614,6 +610,12 @@ async fn registry_object_set(
                 }
             }
         };
+        let change = if authorisation_write {
+            Some(server.inner.cache.grant_revocations.begin_change().await)
+        } else {
+            None
+        };
+        let result = server.registry().write(write).await?;
 
         let object_id = match (modification, result) {
             (Modification::Update { id, object }, RegistryWriteResult::Success(_)) => {
@@ -671,6 +673,14 @@ async fn registry_object_set(
             }
         };
 
+        if change.is_some() && object_id.is_some() {
+            server
+                .invalidate_caches_after_write(std::mem::take(&mut cache_invalidator), change)
+                .await?;
+        } else {
+            drop(change);
+        }
+
         // Dispatch tasks
         if !tasks.is_empty()
             && let Some(object_id) = object_id
@@ -726,6 +736,11 @@ async fn registry_object_set(
                 continue;
             }
 
+            let change = if authorisation_write {
+                Some(server.inner.cache.grant_revocations.begin_change().await)
+            } else {
+                None
+            };
             match server
                 .registry()
                 .write(RegistryWrite::Delete {
@@ -740,17 +755,33 @@ async fn registry_object_set(
                 .await?
             {
                 RegistryWriteResult::Success(_) => {
-                    if let ObjectInner::Account(account) = &object.inner {
-                        for sharee_id in server
-                            .revoke_account_grants(id.document_id())
-                            .await
-                            .caused_by(trc::location!())?
-                        {
-                            server
-                                .invalidate_grantee(&mut cache_invalidator, sharee_id)
-                                .await;
+                    let revoked_grants = if matches!(object.inner, ObjectInner::Account(_)) {
+                        match server.revoke_account_grants(id.document_id()).await {
+                            Ok(sharees) => {
+                                for sharee_id in sharees {
+                                    server
+                                        .invalidate_grantee(&mut cache_invalidator, sharee_id)
+                                        .await;
+                                }
+                                Ok(())
+                            }
+                            Err(err) => Err(err.caused_by(trc::location!())),
                         }
+                    } else {
+                        Ok(())
+                    };
+                    cache_invalidator.process_delete(id, &object);
+                    if change.is_some() {
+                        server
+                            .invalidate_caches_after_write(
+                                std::mem::take(&mut cache_invalidator),
+                                change,
+                            )
+                            .await?;
+                    }
 
+                    revoked_grants?;
+                    if let ObjectInner::Account(account) = &object.inner {
                         schedule_account_destruction(set.server, id, account).await?;
                     }
 
@@ -760,7 +791,6 @@ async fn registry_object_set(
                         trc::error!(err.details("Failed to delete cached application bundle"));
                     }
 
-                    cache_invalidator.process_delete(id, &object);
                     set.response.destroyed.push(id);
                 }
                 err => {

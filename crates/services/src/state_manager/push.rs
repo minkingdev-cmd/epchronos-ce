@@ -447,7 +447,7 @@ pub fn spawn_push_manager(inner: Arc<Inner>) -> mpsc::Sender<Event> {
                             for id in ids.iter() {
                                 if let Some(subscription) = push_servers.get_mut(id) {
                                     if subscription.server.expires > current_time {
-                                        // Do not enqueue events already routed before this registration.
+                                        // Do not enqueue notifications published before restoration.
                                         if subscription
                                             .restored_at
                                             .is_some_and(|restored_at| epoch < restored_at)
@@ -799,7 +799,7 @@ async fn load_current_subscriptions(
 ) {
     let revocations = &inner.cache.grant_revocations;
     loop {
-        let epoch = revocations.stable_epoch();
+        let epoch = revocations.stable_epoch().await;
         let server = inner.build_server();
         let loaded = if server.core.network.roles.push_notifications
             && (server.core.jmap.push_total_shards <= 1
@@ -810,7 +810,7 @@ async fn load_current_subscriptions(
         } else {
             Ok(None)
         };
-        if revocations.stable_epoch() == epoch {
+        if revocations.stable_epoch().await == epoch {
             return (server, epoch, loaded);
         }
     }

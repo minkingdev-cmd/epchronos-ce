@@ -380,8 +380,7 @@ pub(crate) async fn http_request(
                     Some(deadline.saturating_duration_since(tokio::time::Instant::now()));
                 // The body is buffered, so cloning retains it for a possible 307/308.
                 let hop = request.try_clone().expect("buffered push request");
-                // execute() calls the transport synchronously; only the response future is awaited.
-                let Some(response) = revocations.admit(epoch, || client.execute(hop)) else {
+                let Some(response) = revocations.admit(epoch, || client.execute(hop)).await else {
                     return PushOutcome::Blocked;
                 };
                 match response.await {

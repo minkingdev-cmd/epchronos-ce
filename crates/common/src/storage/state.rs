@@ -91,11 +91,15 @@ impl Server {
 
 impl Inner {
     pub async fn publish_push_notification(&self, notification: PushNotification) -> bool {
+        let epoch = self.cache.grant_revocations.epoch();
         if !self.ipc.push_subscribers.dispatch(&notification)
             || self
                 .ipc
                 .push_tx
-                .send(PushEvent::Publish { notification })
+                .send(PushEvent::Publish {
+                    notification,
+                    epoch,
+                })
                 .await
                 .is_ok()
         {

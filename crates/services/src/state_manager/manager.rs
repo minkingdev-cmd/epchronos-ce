@@ -38,8 +38,10 @@ pub fn spawn_push_router(inner: Arc<Inner>, mut change_rx: mpsc::Receiver<PushEv
                         .register_push(&activate, &expired);
                 }
 
-                PushEvent::Publish { notification } => {
-                    let epoch = inner.cache.grant_revocations.epoch();
+                PushEvent::Publish {
+                    notification,
+                    epoch,
+                } => {
                     if push_tx
                         .send(Event::Push {
                             notification,
