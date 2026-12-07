@@ -1,0 +1,184 @@
+"""Local iTIP delivery and tenant isolation (S1 native local delivery, S1b matching tenant bindings).
+
+Rule under test: iTIP between two local accounts is delivered directly into the attendee's RFC 6638 schedule inbox
+(no mail). If either domain is tenant-bound, both must be bound with equal bindings; unbound <-> unbound is upstream
+behaviour. Scheduling is driven two ways: JMAP CalendarEvent/set (JSCalendar-bis `organizerCalendarAddress` and
+participant `calendarAddress`, sendSchedulingMessages=true) and a CalDAV PUT with ORGANIZER/ATTENDEE.
+Delivery is observed in the attendee's schedule inbox (resource count) and calendar (uid visible). Attendees that
+cannot log in (admin-created accounts in unbound domains) are observed with the recovery-admin basic credentials.
+Uses the helpers and the bound baseline of test_tenant_security (tenant-a=101, tenant-b=202)."""
+import re
+import time
+import unittest
+from urllib.parse import quote
+
+import requests
+
+import lib
+from lib import CE, CORE, account_id, call1, event, jmap, new_calendar, session, token, uid
+from test_tenant_security import Base, _auth, ensure_domain, reg, reload_settings
+
+XML = {"Content-Type": "application/xml"}
+WAIT = 20          # seconds to wait for a delivery that is expected
+QUIET = 12         # seconds to wait before declaring that nothing arrived
+UNBOUND_A, UNBOUND_B = "standalone.example", "standalone-two.example"
+
+
+def req(method, path, tok=None, **kw):
+    """DAV request: bearer token when given, else the recovery admin (basic)."""
+    h = dict(kw.pop("headers", {}))
+    auth = None
+    if tok:
+        h["Authorization"] = "Bearer " + tok
+    else:
+        auth = _auth()
+    return requests.request(method, CE + path, headers=h, auth=auth, timeout=60, allow_redirects=False, **kw)
+
+
+class Party:
+    """A scheduling participant: address (account name) and how to look at its inbox and calendar."""
+
+    def __init__(self, name, tok=None):
+        self.name, self.tok = name, tok
+        self.acct = account_id(tok) if tok else None
+
+    @property
+    def inbox(self):
+        return "/dav/itip/%s/inbox/" % quote(self.name)
+
+    def inbox_count(self):
+        r = req("PROPFIND", self.inbox, self.tok, headers={**XML, "Depth": "1"},
+                data='<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:getetag/></d:prop></d:propfind>')
+        return r.text.count("<D:response>") - 1 if r.status_code == 207 else 0    # minus the collection itself
+
+    def calendar_has(self, u):
+        """uid visible in a CalDAV calendar of this party (default calendar, depth 1 REPORT by uid)."""
+        r = req("REPORT", "/dav/cal/%s/default/" % quote(self.name), self.tok, headers={**XML, "Depth": "1"}, data=(
+            '<?xml version="1.0"?><c:calendar-query xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:d="DAV:">'
+            '<d:prop><d:getetag/></d:prop><c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT">'
+            '<c:prop-filter name="UID"><c:text-match>%s</c:text-match></c:prop-filter></c:comp-filter>'
+            '</c:comp-filter></c:filter></c:calendar-query>' % u))
+        return r.status_code == 207 and "<D:response>" in r.text
+
+    def snapshot(self):
+        return self.inbox_count()
+
+    def delivered(self, before, u):
+        return self.inbox_count() > before or self.calendar_has(u)
+
+
+def ics(u, org, att):
+    return ("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//bb//EN\r\nBEGIN:VEVENT\r\nUID:%s\r\nDTSTAMP:20261201T000000Z\r\n"
+            "DTSTART:20270701T100000Z\r\nDURATION:PT1H\r\nSUMMARY:sched\r\nORGANIZER:mailto:%s\r\n"
+            "ATTENDEE;PARTSTAT=ACCEPTED:mailto:%s\r\nATTENDEE;RSVP=TRUE;PARTSTAT=NEEDS-ACTION:mailto:%s\r\n"
+            "END:VEVENT\r\nEND:VCALENDAR\r\n" % (u, org, org, att))
+
+
+class Scheduling(Base):
+    # ----- drivers: each returns the uid used; the organizer's own event must be created normally ------------
+    def via_jmap(self, org_tok, org_name, att_name):
+        acct = account_id(org_tok)
+        cal = new_calendar(org_tok, acct)
+        u = uid()
+        e = event(u, "sched", "2027-07-01T10:00:00", cal, tz="UTC")
+        e["organizerCalendarAddress"] = "mailto:" + org_name
+        e["participants"] = {
+            "o": {"@type": "Participant", "name": "org", "calendarAddress": "mailto:" + org_name,
+                  "roles": {"owner": True, "attendee": True}, "participationStatus": "accepted"},
+            "a": {"@type": "Participant", "name": "att", "calendarAddress": "mailto:" + att_name,
+                  "roles": {"attendee": True}, "participationStatus": "needs-action", "expectReply": True}}
+        r = call1(org_tok, "CalendarEvent/set", {"accountId": acct, "sendSchedulingMessages": True,
+                                                 "create": {"c": e}})
+        self.assertIn("c", r.get("created", {}), "organizer's own event was not created: %s" % r)
+        return u
+
+    def via_caldav(self, org_tok, org_name, att_name):
+        u = uid()
+        r = req("PUT", "/dav/cal/%s/default/%s.ics" % (quote(org_name), u), org_tok,
+                headers={"Content-Type": "text/calendar"}, data=ics(u, org_name, att_name))
+        self.assertIn(r.status_code, (200, 201, 204), "organizer's own event was not created: %s" % r.text[:200])
+        return u
+
+    DRIVERS = (("JMAP", "via_jmap"), ("CalDAV", "via_caldav"))
+
+    def expect(self, org_tok, org_name, att, delivered):
+        for label, drv in self.DRIVERS:
+            with self.subTest(driver=label):
+                before = att.snapshot()
+                u = getattr(self, drv)(org_tok, org_name, att.name)
+                if delivered:
+                    ok = lib.wait_for(lambda: att.delivered(before, u), WAIT, 1.0)
+                    print("\n[%s] delivered: inbox grew=%s, calendar=%s" % (
+                        label, att.inbox_count() > before, att.calendar_has(u)))
+                    self.assertTrue(ok, "%s: no iTIP delivery to %s" % (label, att.name))
+                else:
+                    time.sleep(QUIET)
+                    self.assertEqual(att.inbox_count(), before, "%s: an iTIP message reached %s" % (label, att.name))
+                    self.assertFalse(att.calendar_has(u), "%s: the event reached %s's calendar" % (label, att.name))
+
+    def party(self, user):
+        tok = token(user)
+        return tok, Party(session(tok)["username"], tok)
+
+    # ----- tests -------------------------------------------------------------------------------------------
+    def test_s1_same_tenant_delivers(self):
+        """tenant-a -> tenant-a (alice -> bob): delivery arrives (inbox and/or calendar), via JMAP and CalDAV."""
+        ta, alice = self.party("alice")
+        _, bob = self.party("bob")
+        self.expect(ta, alice.name, bob, delivered=True)
+
+    def test_s2_cross_tenant_never_delivers(self):
+        """tenant-a -> tenant-b (alice -> carol): nothing arrives via JMAP or CalDAV; the organizer's event is
+        created normally (asserted by the drivers)."""
+        ta, alice = self.party("alice")
+        _, carol = self.party("carol")
+        self.expect(ta, alice.name, carol, delivered=False)
+
+    def test_s3_bound_to_unbound_never_delivers(self):
+        """tenant-a (bound) -> an account in an unbound domain: nothing arrives. The recipient is created through
+        the registry; it is observed with the admin credentials (precondition: the admin can read its inbox)."""
+        ta, alice = self.party("alice")
+        name = "unbound" + uid()[3:9]
+        r = reg("x:Account/set", {"create": {"u": {"@type": "User", "name": name, "domainId": self.plain_id}}})
+        self.assertIn("u", r.get("created", {}), "setup: cannot create the unbound-domain account: %s" % r)
+        target = Party("%s@%s" % (name, UNBOUND_A))
+        self.expect(ta, alice.name, target, delivered=False)
+
+    def test_s4_unbound_to_unbound_delivers(self):
+        """Two accounts in two unbound domains (standalone mode, upstream behaviour): delivery arrives. The
+        recipient is observed with admin credentials. SKIPs if standalone logins cannot be provisioned."""
+        ensure_domain(UNBOUND_B, None)
+        self.standalone_mode(username_domain=UNBOUND_B)
+        tb = token("bob")
+        try:
+            bob = Party(session(tb)["username"])
+        except AssertionError as e:
+            self.skipTest("cannot provision a standalone account in %s: %s" % (UNBOUND_B, e))
+        self.assertTrue(bob.name.endswith("@" + UNBOUND_B), bob.name)
+        self.standalone_mode(username_domain=UNBOUND_A)
+        ta = token("alice")
+        alice_name = session(ta)["username"]
+        self.assertTrue(alice_name.endswith("@" + UNBOUND_A), alice_name)
+        if req("PROPFIND", bob.inbox, None, headers={**XML, "Depth": "0"}).status_code != 207:
+            self.skipTest("admin credentials cannot observe the standalone attendee's schedule inbox")
+        self.expect(ta, alice_name, bob, delivered=True)
+
+    def test_s5_no_mail_is_stored(self):
+        """After a same-tenant delivery the attendee has no Email objects: Email/* is unavailable on the
+        calendar-only build (error response) or returns zero ids."""
+        ta, alice = self.party("alice")
+        tb, bob = self.party("bob")
+        before = bob.snapshot()
+        u = self.via_jmap(ta, alice.name, bob.name)
+        self.assertTrue(lib.wait_for(lambda: bob.delivered(before, u), WAIT, 1.0), "control: no delivery")
+        r = jmap(tb, [("Email/query", {"accountId": bob.acct})], using=[CORE, "urn:ietf:params:jmap:mail"], raw=True)
+        if r.status_code != 200:
+            print("\nEmail/query rejected: HTTP", r.status_code, "(Email not available)")
+            return
+        name, res, _ = r.json()["methodResponses"][0]
+        print("\nEmail/query ->", name, str(res)[:160])
+        self.assertTrue(name == "error" or res.get("ids") == [], "attendee has Email objects: %s" % (res,))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -3,6 +3,7 @@
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 export BB_STATE=${BB_STATE:-$here/.run}
+mkdir -p "$BB_STATE/ce/logs"   # tracer log directory, so CE logs are kept
 trap '"$here/ce/down.sh"; "$here/keycloak/down.sh"' EXIT
 "$here/keycloak/up.sh" && "$here/ce/up.sh" || exit 2
 cd "$here" || exit 2
