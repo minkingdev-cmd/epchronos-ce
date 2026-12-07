@@ -22,6 +22,7 @@ impl SqliteStore {
         mut batch: Batch<'_>,
         assigned_ids: &mut AssignedIds,
     ) -> trc::Result<()> {
+        batch.reject_expected_change_id()?;
         let mut retry_count = 0;
         let start = Instant::now();
         let mark = assigned_ids.mark();

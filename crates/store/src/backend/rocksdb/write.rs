@@ -206,6 +206,14 @@ fn read_counter(
     }
 }
 
+fn check_change_id(current: i64, expected: i64) -> Result<(), CommitError> {
+    if current == expected {
+        Ok(())
+    } else {
+        Err(trc::JmapEvent::StateMismatch.into_err().into())
+    }
+}
+
 impl RocksDBTransaction<'_, '_> {
     fn commit(&mut self) -> Result<(), CommitError> {
         let mut cursor = BatchCursor::new(self.batch);
@@ -218,6 +226,7 @@ impl RocksDBTransaction<'_, '_> {
             .db
             .transaction_opt(&WriteOptions::default(), &self.txn_opts);
 
+        let mut expected_change_id = self.batch.expected_change_id;
         if self.batch.has_allocations() {
             let cf = cfs.get(Subspace::Counter).clone();
             let mut key_buf = Vec::with_capacity(16);
@@ -238,8 +247,14 @@ impl RocksDBTransaction<'_, '_> {
                         txn.put_cf(&cf, &key_buf, &value.to_le_bytes()[..])?;
                     }
                     _ => {
-                        let last_id =
-                            read_counter(&txn, &cf, &key_buf)? + allocation.increment_by();
+                        let current = read_counter(&txn, &cf, &key_buf)?;
+                        if let Some((counter, expected)) = expected_change_id
+                            && matches!(allocation, Allocation::ChangeId(change) if change == counter)
+                        {
+                            check_change_id(current, expected)?;
+                            expected_change_id = None;
+                        }
+                        let last_id = current + allocation.increment_by();
                         txn.put_cf(&cf, &key_buf, &last_id.to_le_bytes()[..])?;
                         result.apply(allocation, last_id)?;
                     }
@@ -248,6 +263,25 @@ impl RocksDBTransaction<'_, '_> {
         }
 
         let mut key_buf = Vec::with_capacity(64);
+        if let Some((counter, expected)) = expected_change_id {
+            Allocation::ChangeId(counter).serialize_key_into(&mut key_buf, 0);
+            let current = read_counter(&txn, cfs.get(Subspace::Counter), &key_buf)?;
+            check_change_id(current, expected)?;
+        }
+
+        // A concurrent Calendar write after the counter read must reach commit conflict
+        // detection, rather than failing a per-object assertion against a newer value.
+        let assert_snapshot = self
+            .batch
+            .expected_change_id
+            .is_some()
+            .then(|| txn.snapshot());
+        let assert_options = assert_snapshot.as_ref().map(|snapshot| {
+            let mut options = ReadOptions::default();
+            options.set_snapshot(snapshot);
+            options
+        });
+
         for op in self.batch.ops.iter_mut() {
             match cursor.advance(op, result) {
                 Advance::Cursor => {}
@@ -359,8 +393,12 @@ impl RocksDBTransaction<'_, '_> {
                     cursor.value_key(class, &mut key_buf, 0);
                     let cf = cfs.get(cursor.subspace(class));
 
-                    let matches = txn
-                        .get_pinned_for_update_cf(cf, &key_buf, true)?
+                    let value = if let Some(options) = &assert_options {
+                        txn.get_pinned_for_update_cf_opt(cf, &key_buf, true, options)?
+                    } else {
+                        txn.get_pinned_for_update_cf(cf, &key_buf, true)?
+                    };
+                    let matches = value
                         .map(|value| assert_value.matches(&value))
                         .unwrap_or_else(|| assert_value.is_none());
 
@@ -377,6 +415,7 @@ impl RocksDBTransaction<'_, '_> {
         #[cfg(stalwart_tests)]
         self.probe.stall();
 
+        drop(assert_snapshot);
         txn.commit().map_err(Into::into)
     }
 }

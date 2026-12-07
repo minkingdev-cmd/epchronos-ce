@@ -29,7 +29,7 @@ use crate::calendar_event::{
         validate_time_zones,
     },
 };
-use crate::changes::state::JmapCacheState;
+use crate::changes::state::{JmapCacheState, ViewerChangeId};
 use crate::generate_uid;
 use calcard::{
     common::{
@@ -96,7 +96,9 @@ use store::{
     ValueKey,
     ahash::{AHashMap, AHashSet},
     roaring::RoaringBitmap,
-    write::{Archive, ArchiveBytes, BatchBuilder, Slot, now, serialize::rkyv_deserialize},
+    write::{
+        Archive, ArchiveBytes, BatchBuilder, Slot, ValueClass, now, serialize::rkyv_deserialize,
+    },
 };
 use trc::AddContext;
 use types::{
@@ -238,8 +240,52 @@ impl CalendarEventSet for Server {
     ) -> trc::Result<SetResponse<calendar_event::CalendarEvent>> {
         let account_id = request.account_id.document_id();
         let metadata = ObjectMetadata::new(self, access_token, using, MetadataType::CalendarEvent);
-        let sampled = metadata.viewer_change_id(self, account_id).await?;
-        let cache = if uids_locked {
+        let expected_change_id = if request.if_in_state.is_some() {
+            if self.store().id() != "rocksdb" {
+                return Err(trc::JmapEvent::InvalidArguments
+                    .into_err()
+                    .details("CalendarEvent/set ifInState requires RocksDB"));
+            }
+
+            // The wire state is max(event state, viewer state), not the Calendar counter.
+            // Sample the counter before validating the supplied token against both states.
+            Some(
+                self.store()
+                    .get_counter(ValueKey {
+                        account_id,
+                        collection: 0,
+                        document_id: 0,
+                        class: ValueClass::ChangeId(SyncCollection::Calendar.change_group()),
+                    })
+                    .await?,
+            )
+        } else {
+            None
+        };
+        let sampled = if expected_change_id.is_some() {
+            ViewerChangeId::read(
+                self.store(),
+                metadata.state_viewer(),
+                account_id,
+                Collection::CalendarEvent,
+            )
+            .await?
+        } else {
+            metadata.viewer_change_id(self, account_id).await?
+        };
+        let cache = if let Some(expected) = expected_change_id {
+            self.fetch_groupware_resources_at(
+                access_token.account_id(),
+                account_id,
+                SyncCollection::Calendar,
+                u64::try_from(expected).map_err(|_| {
+                    trc::StoreEvent::DataCorruption
+                        .into_err()
+                        .details("Negative Calendar change counter")
+                })?,
+            )
+            .await?
+        } else if uids_locked {
             self.fetch_locked_groupware_resources(
                 access_token.account_id(),
                 account_id,
@@ -1638,7 +1684,15 @@ impl CalendarEventSet for Server {
         }
 
         // Write changes
-        if !batch.is_empty() {
+        let has_writes = !batch.is_empty();
+        if let Some(expected) = expected_change_id {
+            batch.expect_change_id(
+                account_id,
+                SyncCollection::Calendar.change_group(),
+                expected,
+            );
+        }
+        if has_writes || expected_change_id.is_some() {
             let assigned_ids = match context.metadata.commit(self, batch).await {
                 Ok(assigned_ids) => assigned_ids,
                 Err(err) if err.is_assertion_failure() => {
@@ -1658,9 +1712,11 @@ impl CalendarEventSet for Server {
                 response.add_created_properties(&create_id, server_set);
             }
 
-            response.new_state =
-                State::Exact(assigned_ids.last_change_id(account_id, SyncCollection::Calendar))
-                    .into();
+            if has_writes {
+                response.new_state =
+                    State::Exact(assigned_ids.last_change_id(account_id, SyncCollection::Calendar))
+                        .into();
+            }
         }
 
         Ok(response)

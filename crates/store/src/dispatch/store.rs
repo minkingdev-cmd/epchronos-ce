@@ -328,6 +328,10 @@ impl Store {
         #[cfg(stalwart_tests)]
         crate::dispatch::StoreOps::count_write_batch();
 
+        if builder.has_expected_change_id() && builder.has_commit_points() {
+            return Err(trc::JmapEvent::RequestTooLarge.into_err());
+        }
+
         let mut assigned_ids = AssignedIds::default();
         let mut commit_points = builder.commit_points();
 

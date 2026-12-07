@@ -445,6 +445,7 @@ mod contention_tests;
 
 #[derive(Debug)]
 pub struct Batch<'x> {
+    pub(crate) expected_change_id: Option<(ChangeCounter, i64)>,
     pub(crate) change_accounts: &'x [ChangeCounter],
     pub(crate) reservations: &'x [Reservation],
     pub(crate) bounds: &'x [CounterBound],
@@ -528,6 +529,7 @@ pub struct BatchBuilder {
     current_document_id: Option<PendingId>,
     changes: VecMap<u32, ChangeLogBuilder>,
     changed_collections: VecMap<u32, ChangedCollection>,
+    expected_change_id: Option<(ChangeCounter, i64)>,
     change_accounts: Vec<ChangeCounter>,
     reservations: Vec<Reservation>,
     bounds: Vec<CounterBound>,
@@ -644,6 +646,16 @@ impl LogCollection {
 }
 
 impl Batch<'_> {
+    pub(crate) fn reject_expected_change_id(&self) -> trc::Result<()> {
+        if self.expected_change_id.is_some() {
+            Err(trc::StoreEvent::NotSupported
+                .into_err()
+                .details("Change counter expectations require RocksDB"))
+        } else {
+            Ok(())
+        }
+    }
+
     #[inline(always)]
     pub fn has_allocations(&self) -> bool {
         self.has_id_allocations() || !self.bounds.is_empty()
