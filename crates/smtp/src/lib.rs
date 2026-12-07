@@ -58,11 +58,7 @@ impl SpawnQueueManager for IpcReceivers {
 
         // Spawn queue manager
         let queue_rx = self.queue_rx.take().unwrap();
-        if core.network.roles.outbound_mta {
-            queue_rx.spawn(inner.clone());
-        } else {
-            queue_rx.discard();
-        }
+        queue_rx.discard();
 
         // Spawn report manager
         self.report_rx.take().unwrap().spawn(inner);
