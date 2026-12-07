@@ -828,16 +828,7 @@ impl Server {
     }
     // SPDX-SnippetEnd
 
-    pub(super) fn invalidate_local_auth_caches(&self) {
-        // The core reload calls this while holding its epoch guard.
-        self.inner
-            .cache
-            .grant_revocations
-            .record_all_push_access_changes();
-        self.clear_local_auth_caches();
-    }
-
-    fn clear_local_auth_caches(&self) {
+    pub(super) fn clear_local_auth_caches(&self) {
         self.inner.cache.access_tokens.clear();
         self.inner.cache.http_auth.clear();
     }
