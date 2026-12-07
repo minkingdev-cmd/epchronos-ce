@@ -5,19 +5,19 @@
  */
 
 use crate::task_manager::{
-    outcome::{Failure, Outcome, RetryClass},
+    outcome::{ErrorClass, Failure, Outcome, RetryClass},
     tasks::{SmtpRejection, append_error},
 };
 use calcard::icalendar::{ICalendarParticipationStatus, ICalendarProperty};
 use common::{
     DEFAULT_LOGO_BASE64, Server,
-    auth::AccountInfo,
+    auth::{AccountInfo, BuildAccessToken},
     config::groupware::CalendarTemplateVariable,
     i18n::Locale,
     network::{ServerInstance, stream::NullIo},
 };
 use groupware::{
-    calendar::itip::ItipIngest,
+    calendar::itip::{ItipIngest, ItipIngestError, ItipOrigin},
     scheduling::{
         ItipSummary, ItipValue,
         format::{DateStyle, TextFormatter, hyperlink},
@@ -30,6 +30,7 @@ use mail_builder::{
 };
 use mail_parser::decoders::html::html_to_text;
 use registry::{
+    schema::enums::Permission,
     schema::structs::{Task, TaskCalendarItipContents, TaskCalendarItipMessage},
     types::{EnumImpl, list::List, map::Map},
 };
@@ -185,6 +186,83 @@ async fn send_imip(
         let mut shared_body = None;
 
         for recipient in itip_message.to.iter() {
+            // Use the local mail delivery lookup, without mail routing or ingest.
+            let local_delivery: Result<bool, ItipIngestError> = async {
+                let Some(recipient_id) = server
+                    .account_id_from_email(recipient.as_str(), false)
+                    .await?
+                else {
+                    return Ok(false);
+                };
+                if !server.core.groupware.itip_enabled {
+                    return Ok(true);
+                }
+                let data = itip_message.i_calendar_data.as_str();
+                let limit = server.core.groupware.itip_inbound_max_ical_size;
+                if data.len() >= limit {
+                    trc::event!(
+                        Calendar(trc::CalendarEvent::ItipMessageError),
+                        AccountId = account_id,
+                        DocumentId = document_id,
+                        From = from.to_owned(),
+                        To = recipient.clone(),
+                        Reason = "iMIP message too large",
+                        Limit = limit,
+                        Size = data.len(),
+                    );
+                    return Ok(true);
+                }
+
+                server
+                    .access_token(recipient_id)
+                    .await?
+                    .build()
+                    .enforce_permission(Permission::CalendarSchedulingReceive)?;
+                let recipient_info = server.account_info(recipient_id).await?;
+                Box::pin(server.itip_ingest(
+                    &recipient_info,
+                    from,
+                    ItipOrigin::Submission,
+                    recipient.as_str(),
+                    data,
+                ))
+                .await?;
+                trc::event!(
+                    Calendar(trc::CalendarEvent::ItipMessageReceived),
+                    AccountId = recipient_id,
+                    From = from.to_owned(),
+                    To = recipient.clone(),
+                );
+                Ok(true)
+            }
+            .await;
+            match local_delivery {
+                Ok(false) => (),
+                Ok(true) => continue,
+                Err(err) => {
+                    let (reason, retry) = match err {
+                        ItipIngestError::Message(err) => (err.to_string(), false),
+                        ItipIngestError::Internal(err) => (
+                            err.to_string(),
+                            matches!(ErrorClass::of(&err), ErrorClass::Retry(_)),
+                        ),
+                    };
+                    if retry {
+                        append_error(&mut errors, format_args!("{recipient}: {reason}"));
+                        retry_to.push(recipient.clone());
+                    }
+                    trc::event!(
+                        Calendar(trc::CalendarEvent::ItipMessageError),
+                        AccountId = account_id,
+                        DocumentId = document_id,
+                        From = from.to_owned(),
+                        To = recipient.clone(),
+                        Reason = reason,
+                    );
+                    continue;
+                }
+            }
+
             // Build template
             let personal_body;
             let body = if template
