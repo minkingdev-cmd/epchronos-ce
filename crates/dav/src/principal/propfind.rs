@@ -304,21 +304,9 @@ impl PrincipalPropFind for Server {
 
                             fields.push(DavPropertyValue::new(property.clone(), hrefs));
                         }
-                        PrincipalProperty::AddressbookHomeSet => {
-                            let hrefs = build_home_set(
-                                self,
-                                access_token,
-                                account.name(),
-                                account_id,
-                                false,
-                            )
-                            .await
-                            .caused_by(trc::location!())?;
-
-                            fields.push(DavPropertyValue::new(property.clone(), hrefs));
-                        }
-
-                        PrincipalProperty::PrincipalAddress => {
+                        // CardDAV is not served by the calendar-only build.
+                        PrincipalProperty::AddressbookHomeSet
+                        | PrincipalProperty::PrincipalAddress => {
                             fields_not_found.push(DavPropertyValue::empty(property.clone()));
                         }
                         PrincipalProperty::CalendarUserAddressSet => {
