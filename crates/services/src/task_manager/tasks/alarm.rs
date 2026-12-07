@@ -50,19 +50,15 @@ use types::{
 };
 use utils::text::hex_encode;
 
-// The legacy renderer contains an enterprise-only template selection.
-#[cfg(feature = "enterprise")]
+// The legacy renderer is disabled; its LicenseRef-SEL snippet is retained.
+#[cfg(any())]
 use {
     calcard::icalendar::{
         ArchivedICalendarComponent, ArchivedICalendarParameterName, ArchivedICalendarProperty,
-        ICalendar,
     },
     common::{auth::AccountInfo, config::groupware::CalendarTemplateVariable},
     groupware::{
-        calendar::{
-            attendee_view::AttendeeView, identity::ParticipantIdentityAddresses,
-            privacy::EventViewer, rights::EventAcl,
-        },
+        calendar::attendee_view::AttendeeView,
         scheduling::{
             ItipTime, ItipTimeKind, ItipValue,
             format::{DateStyle, TextFormatter, hyperlink},
@@ -161,10 +157,16 @@ async fn send_email_alarm(server: &Server, task: &TaskCalendarAlarmEmail) -> trc
     else {
         return alarm.build_next(server, event, fired).await;
     };
-    // A one-off alert can be dismissed before its due time. A series keeps the
-    // native cutoff so an acknowledgement does not silence later occurrences.
     if triggered.acknowledged().is_some_and(|acknowledged| {
-        task.recurrence_id.is_none() || acknowledged >= fired.alarm_time
+        task.recurrence_id.is_none()
+            || acknowledged >= fired.alarm_time
+            || event.is_occurrence_acknowledgement(
+                alarm.target,
+                task.event_id as u16,
+                recurrence_key,
+                triggered,
+                acknowledged,
+            )
     }) {
         return alarm
             .skip(server, event, fired, "Alarm was acknowledged")
@@ -637,33 +639,6 @@ impl<'x> AlarmContext<'x> {
         }
     }
 
-    #[cfg(feature = "enterprise")]
-    async fn attendee_list(
-        &self,
-        server: &Server,
-        account_info: &AccountInfo,
-        event: &ArchivedCalendarEventContent,
-    ) -> trc::Result<AttendeeView> {
-        let Some(resources) = self.shared_resources.as_ref() else {
-            return Ok(AttendeeView::All);
-        };
-        let acl = EventAcl::for_calendars(
-            resources,
-            &self.access_token,
-            self.calendar_ids.iter().copied(),
-        );
-        if !AttendeeView::is_restricted(self.meta.flags.to_native(), EventViewer::Sharee, &acl) {
-            return Ok(AttendeeView::All);
-        }
-        let identities = server
-            .identity_addresses(self.target_id, account_info)
-            .await
-            .caused_by(trc::location!())?;
-        let ical =
-            rkyv_deserialize::<_, ICalendar>(&event.data.event).caused_by(trc::location!())?;
-        Ok(AttendeeView::resolve(&acl, identities, &ical))
-    }
-
     async fn build_next(
         &mut self,
         server: &Server,
@@ -758,14 +733,14 @@ impl FiredAlarm {
     }
 }
 
-#[cfg(feature = "enterprise")]
+#[cfg(any())]
 struct Details {
     to: String,
     subject: String,
     body: String,
 }
 
-#[cfg(feature = "enterprise")]
+#[cfg(any())]
 #[allow(clippy::too_many_arguments)]
 async fn build_template(
     server: &Server,

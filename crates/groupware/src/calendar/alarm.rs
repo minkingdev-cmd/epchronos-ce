@@ -262,13 +262,6 @@ pub enum TriggeredAlarm<'x> {
 }
 
 impl<'x> TriggeredAlarm<'x> {
-    pub fn component(&self) -> Option<&'x ArchivedICalendarComponent> {
-        match self {
-            TriggeredAlarm::Component(component) => Some(component),
-            TriggeredAlarm::Default { .. } => None,
-        }
-    }
-
     pub fn alert_id(&self) -> Option<&'x str> {
         match self {
             TriggeredAlarm::Component(component) => component.alarm_jsid(),
@@ -355,6 +348,49 @@ impl ArchivedCalendarEventContent {
                 .get(index as usize)
                 .filter(|component| component.component_type == ICalendarComponentType::VAlarm)
                 .map(TriggeredAlarm::Component),
+        }
+    }
+
+    pub fn is_occurrence_acknowledgement(
+        &self,
+        target: AlarmTarget,
+        comp_id: u16,
+        recurrence_key: Option<u32>,
+        alarm: TriggeredAlarm<'_>,
+        acknowledged: i64,
+    ) -> bool {
+        // JSCalendar overrides are stored as merged components. A matching
+        // acknowledgement on the master is indistinguishable from inheritance.
+        let alert_id = alarm.alert_id();
+        let matches_master = |component: &ArchivedICalendarComponent| {
+            component.component_type == ICalendarComponentType::VAlarm
+                && alert_id.is_some_and(|id| component.alarm_jsid() == Some(id))
+                && component.acknowledged() == Some(acknowledged)
+        };
+        match target {
+            AlarmTarget::Owner => {
+                let event = &self.data.event;
+                event
+                    .components
+                    .get(comp_id as usize)
+                    .is_some_and(ArchivedICalendarComponent::is_recurrence_override)
+                    && !event
+                        .main_component()
+                        .into_iter()
+                        .flat_map(|component| component.component_ids.iter())
+                        .filter_map(|id| event.components.get(id.to_native() as usize))
+                        .any(matches_master)
+            }
+            AlarmTarget::Sharee(account_id) => recurrence_key
+                .zip(self.preferences(account_id))
+                .is_some_and(|(key, preferences)| {
+                    preferences.instance_with_alerts(key).is_some()
+                        && !preferences
+                            .instance_with_alerts(BASE_INSTANCE)
+                            .into_iter()
+                            .flat_map(|base| base.alerts.iter())
+                            .any(matches_master)
+                }),
         }
     }
 }
