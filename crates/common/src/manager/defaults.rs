@@ -54,27 +54,6 @@ async fn insert_safe_defaults(bp: &mut Bootstrap) -> trc::Result<()> {
     let is_recovery_mode = bp.registry.is_recovery_mode();
     let is_bootstrap_mode = bp.registry.is_bootstrap_mode();
 
-    #[cfg(not(stalwart_tests))]
-    if bp.registry.count_object(ObjectType::Application).await? == 0 {
-        bp.registry
-            .write(RegistryWrite::insert(
-                &Application {
-                    description: "Stalwart Web Interface".to_string(),
-                    enable: true,
-                    #[cfg(not(feature = "dev_mode"))]
-                    resource_url:
-                        "https://github.com/stalwartlabs/webui/releases/download/v2/webui.zip"
-                            .into(),
-                    #[cfg(feature = "dev_mode")]
-                    resource_url: "file://../webui/.ignore/webui.zip".into(),
-                    url_prefix: Map::new(vec!["/admin".into(), "/account".into()]),
-                    ..Default::default()
-                }
-                .into(),
-            ))
-            .await?;
-    }
-
     if is_bootstrap_mode {
         #[cfg(not(any(feature = "dev_mode", stalwart_tests)))]
         if bp.registry.count_object(ObjectType::SystemSettings).await? == 0 {
@@ -474,11 +453,6 @@ async fn insert_safe_defaults(bp: &mut Bootstrap) -> trc::Result<()> {
         == 0
     {
         for (protocol, name, port, implicit_tls) in [
-            (NetworkListenerProtocol::Smtp, "smtp", 25, false),
-            (NetworkListenerProtocol::Smtp, "submissions", 465, true),
-            (NetworkListenerProtocol::Imap, "imaps", 993, true),
-            (NetworkListenerProtocol::Pop3, "pop3s", 995, true),
-            (NetworkListenerProtocol::ManageSieve, "sieve", 4190, false),
             (NetworkListenerProtocol::Http, "https", 443, true),
             (NetworkListenerProtocol::Http, "http", 8080, false),
         ] {
@@ -551,27 +525,6 @@ async fn insert_safe_defaults(bp: &mut Bootstrap) -> trc::Result<()> {
                 .into(),
             ))
             .await?;
-    }
-
-    #[cfg(not(stalwart_tests))]
-    {
-        use store::write::BatchBuilder;
-        use types::id::Id;
-
-        if bp.registry.count_object(ObjectType::SpamRule).await? == 0
-            && bp
-                .registry
-                .object::<SpamSettings>(Id::singleton())
-                .await?
-                .is_none_or(|spam| spam.spam_filter_rules_url.is_some())
-        {
-            let mut batch = BatchBuilder::new();
-            batch.schedule_task(Task::SpamFilterMaintenance(TaskSpamFilterMaintenance {
-                maintenance_type: TaskSpamFilterMaintenanceType::UpdateRules,
-                status: TaskStatus::now(),
-            }));
-            bp.data_store.write_batch(&mut batch).await?;
-        }
     }
 
     Ok(())

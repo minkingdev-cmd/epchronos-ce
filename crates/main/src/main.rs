@@ -11,13 +11,10 @@
 
 #[cfg(target_os = "linux")]
 use common::manager::systemd::ServiceState;
-use common::{BuildServer, config::server::ServerProtocol, manager::boot::BootManager};
+use common::{BuildServer, manager::boot::BootManager};
 use http::HttpSessionManager;
-use imap::core::ImapSessionManager;
-use managesieve::core::ManageSieveSessionManager;
-use pop3::Pop3SessionManager;
 use services::{StartServices, broadcast::subscriber::spawn_broadcast_subscriber};
-use smtp::{StartQueueManager, core::SmtpSessionManager, drain_queue_manager};
+use smtp::{StartQueueManager, drain_queue_manager};
 use std::{process::ExitCode, time::Duration};
 use trc::Collector;
 use utils::{
@@ -101,38 +98,12 @@ async fn async_main() -> ExitCode {
 
     // Spawn servers
     let (shutdown_tx, shutdown_rx) = init.servers.spawn(|server, acceptor, shutdown_rx| {
-        match &server.protocol {
-            ServerProtocol::Smtp | ServerProtocol::Lmtp => server.spawn(
-                SmtpSessionManager::new(init.inner.clone()),
-                init.inner.clone(),
-                acceptor,
-                shutdown_rx,
-            ),
-            ServerProtocol::Http => server.spawn(
-                HttpSessionManager::new(init.inner.clone()),
-                init.inner.clone(),
-                acceptor,
-                shutdown_rx,
-            ),
-            ServerProtocol::Imap => server.spawn(
-                ImapSessionManager::new(init.inner.clone()),
-                init.inner.clone(),
-                acceptor,
-                shutdown_rx,
-            ),
-            ServerProtocol::Pop3 => server.spawn(
-                Pop3SessionManager::new(init.inner.clone()),
-                init.inner.clone(),
-                acceptor,
-                shutdown_rx,
-            ),
-            ServerProtocol::ManageSieve => server.spawn(
-                ManageSieveSessionManager::new(init.inner.clone()),
-                init.inner.clone(),
-                acceptor,
-                shutdown_rx,
-            ),
-        };
+        server.spawn(
+            HttpSessionManager::new(init.inner.clone()),
+            init.inner.clone(),
+            acceptor,
+            shutdown_rx,
+        );
     });
 
     // Start broadcast subscriber

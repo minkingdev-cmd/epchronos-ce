@@ -119,15 +119,16 @@ impl Listeners {
         let revision = listener.revision;
         let listener = listener.object;
 
-        // Parse protocol
-        let protocol = match listener.protocol {
-            NetworkListenerProtocol::Smtp => ServerProtocol::Smtp,
-            NetworkListenerProtocol::Lmtp => ServerProtocol::Lmtp,
-            NetworkListenerProtocol::Http => ServerProtocol::Http,
-            NetworkListenerProtocol::Imap => ServerProtocol::Imap,
-            NetworkListenerProtocol::Pop3 => ServerProtocol::Pop3,
-            NetworkListenerProtocol::ManageSieve => ServerProtocol::ManageSieve,
-        };
+        if !matches!(listener.protocol, NetworkListenerProtocol::Http) {
+            bp.build_warning(
+                id,
+                format!(
+                    "Skipping listener {:?}: only HTTP listeners are supported",
+                    listener.name
+                ),
+            );
+            return;
+        }
 
         // Build listeners
         let mut listeners = Vec::new();
@@ -234,7 +235,7 @@ impl Listeners {
                 .map_or(DEFAULT_TLS_TIMEOUT, |timeout| timeout.into_inner()),
             id: listener.name.clone(),
             registry_id: id,
-            protocol,
+            protocol: ServerProtocol::Http,
             listeners,
             proxy_networks: if !listener.override_proxy_trusted_networks.is_empty() {
                 listener.override_proxy_trusted_networks.as_slice().to_vec()

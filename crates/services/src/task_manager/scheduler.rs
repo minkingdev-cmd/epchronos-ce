@@ -14,16 +14,12 @@ use std::{
 use crate::task_manager::reconcile::insert_task_if_absent;
 use common::{
     BuildServer, Inner, LONG_1D_SLUMBER,
-    config::mailstore::spamfilter,
     gateway::store::{ExternalPublicKeyStore, KEY_CHECK_INTERVAL},
 };
 use registry::{
     schema::{
-        enums::{TaskSpamFilterMaintenanceType, TaskStoreMaintenanceType, TaskType},
-        structs::{
-            Task, TaskExternalPublicKeyMaintenance, TaskSpamFilterMaintenance, TaskStatus,
-            TaskStoreMaintenance,
-        },
+        enums::{TaskStoreMaintenanceType, TaskType},
+        structs::{Task, TaskExternalPublicKeyMaintenance, TaskStatus, TaskStoreMaintenance},
     },
     types::EnumImpl,
 };
@@ -50,7 +46,6 @@ enum Event {
     Backup,
     OtelMetrics,
     CalculateMetrics,
-    TrainSpamClassifier,
     CheckExternalPublicKeys,
     RenewNodeIdLease,
     // SPDX-SnippetBegin
@@ -112,30 +107,6 @@ pub fn spawn_task_scheduler(inner: Arc<Inner>) {
                 queue.schedule(
                     Instant::now() + server.registry().refresh_node_id_interval(),
                     Event::RenewNodeIdLease,
-                );
-            }
-
-            // Spam classifier training
-            if let Some(train_interval) = server
-                .core
-                .spam
-                .classifier
-                .as_ref()
-                .and_then(|c| c.train_interval)
-            {
-                let next_train = match server.inner.data.spam_classifier.load().as_ref() {
-                    spamfilter::SpamClassifier::FhClassifier {
-                        last_trained_at, ..
-                    }
-                    | spamfilter::SpamClassifier::CcfhClassifier {
-                        last_trained_at, ..
-                    } => now().saturating_sub(*last_trained_at).min(train_interval),
-                    spamfilter::SpamClassifier::Disabled => train_interval,
-                };
-
-                queue.schedule(
-                    Instant::now() + Duration::from_secs(next_train),
-                    Event::TrainSpamClassifier,
                 );
             }
 
@@ -539,35 +510,6 @@ pub fn spawn_task_scheduler(inner: Arc<Inner>) {
                             }
                         }
                     }
-                    Event::TrainSpamClassifier => {
-                        if let Some(train_interval) = server
-                            .core
-                            .spam
-                            .classifier
-                            .as_ref()
-                            .and_then(|c| c.train_interval)
-                        {
-                            // Schedule next training
-                            queue.schedule(
-                                Instant::now() + Duration::from_secs(train_interval),
-                                Event::TrainSpamClassifier,
-                            );
-
-                            if let Some(tasks) = tasks.as_mut() {
-                                trc::event!(
-                                    TaskManager(TaskManagerEvent::TaskQueued),
-                                    Type = TaskType::SpamFilterMaintenance.as_str()
-                                );
-
-                                tasks.push(Task::SpamFilterMaintenance(
-                                    TaskSpamFilterMaintenance {
-                                        maintenance_type: TaskSpamFilterMaintenanceType::Train,
-                                        status: TaskStatus::now(),
-                                    },
-                                ));
-                            }
-                        }
-                    }
 
                     // SPDX-SnippetBegin
                     // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
@@ -820,7 +762,6 @@ impl Event {
             Event::Backup => "backup",
             Event::OtelMetrics => "otelMetrics",
             Event::CalculateMetrics => "calculateMetrics",
-            Event::TrainSpamClassifier => "trainSpamClassifier",
             Event::CheckExternalPublicKeys => "checkExternalPublicKeys",
             Event::RenewNodeIdLease => "renewNodeIdLease",
             // SPDX-SnippetBegin
