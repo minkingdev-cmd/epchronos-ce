@@ -17,7 +17,7 @@ use encodify::base64::LENIENT;
 use http_proto::{HttpRequest, HttpSessionData};
 use hyper::header;
 use mail_parser::Charset;
-use std::{future::Future, sync::Arc};
+use std::future::Future;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BasicLogin {
@@ -50,11 +50,7 @@ impl Authenticator for Server {
         if let Some((mechanism, token)) = req.authorization() {
             // Read the epoch before checking the core so an old snapshot cannot
             // repopulate the HTTP cache in the new epoch.
-            if !Arc::ptr_eq(&self.core, &self.inner.shared_core.load()) {
-                return Err(trc::AuthEvent::Failed
-                    .into_err()
-                    .details("Authentication configuration was reloaded"));
-            }
+            self.assert_authentication_core_current()?;
 
             // Check if the credentials are cached
             if let Some(http_cache) = self.inner.cache.http_auth.get(token) {
@@ -70,14 +66,15 @@ impl Authenticator for Server {
 
                     if access_token.revision() == http_cache.revision {
                         // Enforce authenticated rate limit
-                        return self
+                        let in_flight = self
                             .is_http_authenticated_request_allowed(&access_token, session.remote_ip)
-                            .await
-                            .map(|in_flight| HttpAuthenticated {
-                                in_flight,
-                                access_token,
-                                epoch,
-                            });
+                            .await?;
+                        self.assert_authentication_core_current()?;
+                        return Ok(HttpAuthenticated {
+                            in_flight,
+                            access_token,
+                            epoch,
+                        });
                     }
                 }
 
@@ -151,10 +148,13 @@ impl Authenticator for Server {
             // Enforce authenticated rate limit
             self.is_http_authenticated_request_allowed(&access_token, session.remote_ip)
                 .await
-                .map(|in_flight| HttpAuthenticated {
-                    in_flight,
-                    access_token,
-                    epoch,
+                .and_then(|in_flight| {
+                    self.assert_authentication_core_current()?;
+                    Ok(HttpAuthenticated {
+                        in_flight,
+                        access_token: access_token.with_revocation_epoch(epoch),
+                        epoch,
+                    })
                 })
         } else {
             // Enforce anonymous rate limit

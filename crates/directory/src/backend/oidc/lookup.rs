@@ -227,14 +227,6 @@ impl OpenIdDirectory {
                 "Introspected token is not an access token".to_string(),
             ));
         }
-        if let Some(issuer) = claims.get("iss").and_then(Value::as_str)
-            && !self.accepts_issuer(issuer)
-        {
-            return Err(OidcError::TokenValidation(format!(
-                "Introspected token was issued by '{issuer}'"
-            )));
-        }
-
         self.check_audience(&claims, ctx)?;
         let access = self.token_access(client_claim(&claims)?, token_scopes(&claims), ctx)?;
         let expires_at = claims.get("exp").and_then(Value::as_u64);
@@ -250,6 +242,12 @@ impl OpenIdDirectory {
         ctx: &TokenContext<'_>,
         jwt: Option<&str>,
     ) -> Result<ExternalToken, OidcError> {
+        // Only use an issuer from authenticated claims, before UserInfo enrichment.
+        let issuer = match claims.get("iss") {
+            Some(Value::String(issuer)) if self.accepts_issuer(issuer) => issuer.clone(),
+            None if jwt.is_none() => self.discovery.document.issuer.clone(),
+            _ => return Err(OidcError::TokenValidation("Invalid token issuer".into())),
+        };
         // Bind the identity before supplementing JWT profile claims with UserInfo.
         let (username, tenant, missing_username) = if let Some(claim) =
             self.config.claim_tenant.as_deref()
@@ -300,6 +298,7 @@ impl OpenIdDirectory {
             None => (self.build_unbound_account(username, &claims), None),
         };
         Ok(ExternalToken {
+            issuer,
             account,
             tenant_binding,
             access,
@@ -731,7 +730,7 @@ mod tenant_identity_tests {
                 conformance: Default::default(),
                 web_document: Default::default(),
             },
-            issuers: Box::new([]),
+            issuers: Box::new(["https://idp.example".into()]),
             http: OutboundClient::new(
                 reqwest::Client::builder(),
                 OutboundPolicy::Trusted,
@@ -754,26 +753,39 @@ mod tenant_identity_tests {
             "email": "other@elsewhere.example"
         });
         for jwt in [Some("validated-jwt"), None] {
+            let mut claims = claims.clone();
+            if jwt.is_some() {
+                claims["iss"] = json!("https://idp.example");
+            }
             let token = directory
                 .build_token(claims.clone(), access, None, &ctx, jwt)
                 .await
                 .unwrap();
+            assert_eq!(token.issuer, "https://idp.example");
             assert_eq!(token.account.email, "subject@tenant-a.example");
             assert_eq!(token.account.groups.unwrap(), ["group@tenant-a.example"]);
             let binding = token.tenant_binding.unwrap();
             assert_eq!(binding.domain_id, ObjectId::new(ObjectType::Domain, id));
             assert_eq!(binding.value, "1001");
 
-            for claims in [
+            for mut claims in [
                 json!({"sub": "subject", "tenant": "wrong", "email": "other@elsewhere.example"}),
                 json!({"sub": "subject", "email": "other@elsewhere.example"}),
                 json!({"tenant": 1001, "email": "other@elsewhere.example"}),
             ] {
+                if jwt.is_some() {
+                    claims["iss"] = json!("https://idp.example");
+                }
                 assert!(matches!(
                     directory.build_token(claims, access, None, &ctx, jwt).await,
                     Err(OidcError::AuthorizationFailed(_))
                 ));
             }
+            claims["iss"] = json!("https://other-idp.example");
+            assert!(matches!(
+                directory.build_token(claims, access, None, &ctx, jwt).await,
+                Err(OidcError::TokenValidation(_))
+            ));
         }
 
         directory.config.claim_tenant = None;

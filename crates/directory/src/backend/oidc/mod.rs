@@ -272,6 +272,7 @@ pub struct TokenContext<'x> {
 }
 
 pub struct ExternalToken {
+    pub issuer: String,
     pub account: Account,
     pub tenant_binding: Option<TenantBinding>,
     pub access: TokenAccess,

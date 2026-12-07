@@ -274,9 +274,7 @@ impl CacheInvalidationBuilder {
                     self.invalidate(CacheInvalidation::DomainNegative);
                 }
 
-                if current.tenant_binding != new.tenant_binding
-                    || (current.tenant_binding.is_some() && current.enable && !new.enable)
-                {
+                if current.tenant_binding != new.tenant_binding || (current.enable && !new.enable) {
                     self.domain_access_tokens.insert(id);
                 }
 
@@ -391,12 +389,10 @@ impl CacheInvalidationBuilder {
                 self.invalidate(CacheInvalidation::GroupwareResources(id));
                 self.invalidate(CacheInvalidation::MessageCache(id));
             }
-            ObjectInner::Domain(domain) => {
+            ObjectInner::Domain(_) => {
                 self.invalidate(CacheInvalidation::Domain(id));
                 self.invalidate(CacheInvalidation::DomainLogo(id));
-                if domain.tenant_binding.is_some() {
-                    self.domain_access_tokens.insert(id);
-                }
+                self.domain_access_tokens.insert(id);
             }
             ObjectInner::DkimSignature(object) => {
                 self.invalidate(CacheInvalidation::DkimSignature(

@@ -7369,6 +7369,8 @@ pub struct UserAccount {
     pub time_zone: Option<TimeZone>,
     #[serde(rename = "encryptionAtRest")]
     pub encryption_at_rest: EncryptionAtRest,
+    #[serde(skip)]
+    pub oidc_issuer: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

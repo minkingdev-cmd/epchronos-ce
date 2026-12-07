@@ -123,7 +123,7 @@ impl EventSourceHandler for Server {
                     ping.as_ref().map(|p| p.interval).unwrap_or(LONG_1D_SLUMBER);
                 let mut notifications = Vec::new();
 
-                loop {
+                'events: loop {
                     let received = tokio::time::timeout(timeout, push_rx.recv(&mut notifications)).await;
 
                     let server = inner.build_server();
@@ -168,6 +168,9 @@ impl EventSourceHandler for Server {
                                     }
                                 }
                                 PushNotification::CalendarAlert(calendar_alert) => {
+                                    if !server.is_access_token_current(&access_token) {
+                                        break 'events;
+                                    }
                                     yield Ok(Frame::data(Bytes::from(format!(
                                         "event: calendarAlert\ndata: {}\n\n",
                                         serde_json::to_string(&calendar_alert.into_push_object()).unwrap()
@@ -191,6 +194,9 @@ impl EventSourceHandler for Server {
                     timeout = if !changed.is_empty() {
                         let elapsed = last_message.elapsed();
                         if elapsed >= throttle {
+                            if !server.is_access_token_current(&access_token) {
+                                break;
+                            }
                             last_message = Instant::now();
                             let response =
                                 PushObject::StateChange { changed: std::mem::take(&mut changed) };

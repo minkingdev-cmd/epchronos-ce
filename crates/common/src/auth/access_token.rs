@@ -346,6 +346,7 @@ impl Server {
 
     pub fn is_access_token_current(&self, access_token: &AccessToken) -> bool {
         !access_token.is_grant_revocation_pending(&self.inner.cache.grant_revocations)
+            && !access_token.is_external_revocation_pending(&self.inner.cache.grant_revocations)
             && !access_token.has_expired()
             && self
                 .inner
@@ -397,71 +398,13 @@ impl Server {
                         .caused_by(trc::location!()));
                 };
 
+                // The cache is shared by both core snapshots during a reload.
+                self.assert_authentication_core_current()?;
                 guard.insert(token.clone());
-                Ok(token)
-            }
-        }
-    }
-
-    pub(crate) async fn access_token_from_account(
-        &self,
-        account_id: u32,
-        account: Account,
-    ) -> trc::Result<Arc<AccessTokenInner>> {
-        let revision_account = hash_account(&account);
-        match self
-            .inner
-            .cache
-            .access_tokens
-            .get_value_or_guard_async(&account_id)
-            .await
-        {
-            Ok(token) => {
-                if token.revision_account == revision_account {
-                    trc::event!(
-                        Cache(CacheEvent::Hit),
-                        Key = account_id,
-                        Name = "accessToken",
-                    );
-
-                    Ok(token)
-                } else {
-                    // Token is stale, rebuild it
-                    trc::event!(
-                        Cache(CacheEvent::Stale),
-                        Key = account_id,
-                        Name = "accessToken",
-                    );
-
-                    debug_assert!(
-                        false,
-                        "Token is stale, invalidation should have been triggered"
-                    );
-                    let revision = rand::random::<u64>();
-                    let token: Arc<AccessTokenInner> = self
-                        .build_access_token(account, account_id, revision, revision_account)
-                        .await?
-                        .into();
-                    self.inner
-                        .cache
-                        .access_tokens
-                        .update(account_id, token.clone());
-                    Ok(token)
+                if let Err(err) = self.assert_authentication_core_current() {
+                    self.inner.cache.access_tokens.remove(&account_id);
+                    return Err(err);
                 }
-            }
-            Err(guard) => {
-                trc::event!(
-                    Cache(CacheEvent::Miss),
-                    Key = account_id,
-                    Name = "accessToken",
-                );
-
-                let revision = rand::random::<u64>();
-                let token: Arc<AccessTokenInner> = self
-                    .build_access_token(account, account_id, revision, revision_account)
-                    .await?
-                    .into();
-                guard.insert(token.clone());
                 Ok(token)
             }
         }
@@ -538,19 +481,14 @@ impl AccessToken {
         token_scope: Option<TokenScope>,
         remote_ip: IpAddr,
     ) -> trc::Result<Self> {
-        // A replacement account token does not prove the external tenant binding.
-        if matches!(
-            self.token_scope,
-            Some(TokenScope::External {
-                tenant_bound: true,
-                ..
-            })
-        ) && self.revision() != inner.revision()
+        // A replacement account token does not re-authenticate the external credential.
+        if matches!(self.token_scope, Some(TokenScope::External { .. }))
+            && self.revision() != inner.revision()
         {
             return Err(trc::AuthEvent::Failed
                 .into_err()
                 .account_id(self.account_id())
-                .details("Tenant-bound OAuth session requires reauthentication"));
+                .details("External OAuth session requires reauthentication"));
         }
         if self.scope_idx == 0 {
             assert_credential_version(self.inner.credential_version, inner.credential_version)?;
@@ -583,6 +521,11 @@ impl AccessToken {
 
     pub fn is_grant_revocation_pending(&self, revocations: &GrantRevocations) -> bool {
         self.grant_id().is_some() && self.revocation_epoch != revocations.epoch()
+    }
+
+    pub(crate) fn is_external_revocation_pending(&self, revocations: &GrantRevocations) -> bool {
+        matches!(self.token_scope, Some(TokenScope::External { .. }))
+            && self.revocation_epoch != revocations.epoch()
     }
 
     #[inline(always)]

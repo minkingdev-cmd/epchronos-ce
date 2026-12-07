@@ -38,15 +38,17 @@ impl Server {
         &self,
         account: directory::Account,
     ) -> trc::Result<AccountWithId> {
-        self.synchronize_directory_account(account, None).await
+        self.synchronize_directory_account(account, None, None)
+            .await
     }
 
     pub(crate) async fn synchronize_directory_account(
         &self,
         account: directory::Account,
+        oidc_issuer: Option<&str>,
         tenant_binding: Option<&TenantBinding>,
     ) -> trc::Result<AccountWithId> {
-        Box::pin(self.sync_account(account, tenant_binding)).await
+        Box::pin(self.sync_account(account, oidc_issuer, tenant_binding)).await
     }
 
     pub async fn synchronize_group(&self, group: directory::Group) -> trc::Result<u32> {
@@ -56,6 +58,7 @@ impl Server {
     async fn sync_account(
         &self,
         account: directory::Account,
+        oidc_issuer: Option<&str>,
         tenant_binding: Option<&TenantBinding>,
     ) -> trc::Result<AccountWithId> {
         let (local, domain) = self.validate_address(&account.email).await?;
@@ -101,6 +104,19 @@ impl Server {
                     return Err(trc::AuthEvent::Failed
                         .into_err()
                         .details("OIDC identity does not match a primary user account"));
+                }
+                // An unstamped account cannot establish ownership on first use.
+                if let Some(issuer) = oidc_issuer
+                    && !matches!(
+                        &current_account.inner,
+                        ObjectInner::Account(current)
+                            if matches!(current.as_ref(), Account::User(user)
+                                if user.oidc_issuer.as_deref() == Some(issuer))
+                    )
+                {
+                    return Err(trc::AuthEvent::Failed
+                        .into_err()
+                        .details("OIDC issuer does not own the user account"));
                 }
                 // SPDX-SnippetBegin
                 // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
@@ -210,6 +226,9 @@ impl Server {
                         updated_account.member_group_ids = member_group_ids.into();
                     }
                     let updated_account = Object::from(Account::User(updated_account));
+                    if oidc_issuer.is_some() {
+                        self.assert_authentication_core_current()?;
+                    }
                     match self
                         .registry()
                         .write(RegistryWrite::update(
@@ -303,6 +322,7 @@ impl Server {
                     created_at: UTCDateTime::now(),
                     description: account.description,
                     member_group_ids: member_group_ids.into(),
+                    oidc_issuer: oidc_issuer.map(str::to_owned),
                     // SPDX-SnippetBegin
                     // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
                     // SPDX-License-Identifier: LicenseRef-SEL
@@ -320,6 +340,9 @@ impl Server {
                     ..Default::default()
                 }));
 
+                if oidc_issuer.is_some() {
+                    self.assert_authentication_core_current()?;
+                }
                 match self
                     .registry()
                     .write(RegistryWrite::insert(&account))

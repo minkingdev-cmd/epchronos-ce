@@ -83224,7 +83224,10 @@ impl Pickle for UserAccount {
         if self.time_zone.is_some() {
             bitmap |= 1 << 3;
         }
-        let block = crate::pickle::begin_block(out, 15, 4, bitmap);
+        if self.oidc_issuer.is_some() {
+            bitmap |= 1 << 4;
+        }
+        let block = crate::pickle::begin_block(out, 16, 5, bitmap);
         self.name.pickle(out);
         self.domain_id.pickle(out);
         self.credentials.pickle(out);
@@ -83258,6 +83261,9 @@ impl Pickle for UserAccount {
             value.pickle(out);
         }
         self.encryption_at_rest.pickle(out);
+        if let Some(issuer) = &self.oidc_issuer {
+            issuer.pickle(out);
+        }
         crate::pickle::end_block(out, block);
     }
 
@@ -83364,6 +83370,11 @@ impl Pickle for UserAccount {
         } else {
             Default::default()
         };
+        let oidc_issuer = if block.has(15) && block.flag(4) {
+            Some(Pickle::unpickle(stream)?)
+        } else {
+            None
+        };
         stream.close_block(block);
         Some(Self {
             name: field0,
@@ -83391,6 +83402,7 @@ impl Pickle for UserAccount {
             locale: field12,
             time_zone: field13,
             encryption_at_rest: field14,
+            oidc_issuer,
         })
     }
 }
@@ -83423,6 +83435,7 @@ impl Default for UserAccount {
             locale: Locale::EnUS,
             time_zone: Default::default(),
             encryption_at_rest: Default::default(),
+            oidc_issuer: None,
         }
     }
 }
