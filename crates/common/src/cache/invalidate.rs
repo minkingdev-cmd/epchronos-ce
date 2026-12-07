@@ -110,7 +110,7 @@ impl CacheInvalidationBuilder {
                 let tenant_changed = current.member_tenant_id != new.member_tenant_id;
                 // SPDX-SnippetEnd
                 #[cfg(not(feature = "enterprise"))]
-                let tenant_changed = false;
+                let tenant_changed = current.domain_id != new.domain_id;
                 let details_changed =
                     current.locale != new.locale || current.description != new.description;
                 let groups_changed = current.member_group_ids != new.member_group_ids;
@@ -166,7 +166,7 @@ impl CacheInvalidationBuilder {
                 let tenant_changed = current.member_tenant_id != new.member_tenant_id;
                 // SPDX-SnippetEnd
                 #[cfg(not(feature = "enterprise"))]
-                let tenant_changed = false;
+                let tenant_changed = current.domain_id != new.domain_id;
                 let details_changed =
                     current.locale != new.locale || current.description != new.description;
                 let aliases_changed = current.aliases != new.aliases;
@@ -206,7 +206,7 @@ impl CacheInvalidationBuilder {
                 let tenant_changed = current.member_tenant_id != new.member_tenant_id;
                 // SPDX-SnippetEnd
                 #[cfg(not(feature = "enterprise"))]
-                let tenant_changed = false;
+                let tenant_changed = current.domain_id != new.domain_id;
                 let aliases_changed = current.aliases != new.aliases;
 
                 if was_renamed

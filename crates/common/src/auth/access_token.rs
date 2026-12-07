@@ -174,6 +174,8 @@ impl Server {
                     revision_account,
                     credential_version,
                     account_id,
+                    #[cfg(not(feature = "enterprise"))]
+                    domain_id: Some(account.domain_id.document_id()),
                     // SPDX-SnippetBegin
                     // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
                     // SPDX-License-Identifier: LicenseRef-SEL
@@ -192,6 +194,8 @@ impl Server {
             Account::Group(GroupAccount {
                 roles,
                 permissions,
+                #[cfg(not(feature = "enterprise"))]
+                domain_id,
                 // SPDX-SnippetBegin
                 // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
                 // SPDX-License-Identifier: LicenseRef-SEL
@@ -203,6 +207,8 @@ impl Server {
             | Account::Resource(ResourceAccount {
                 roles,
                 permissions,
+                #[cfg(not(feature = "enterprise"))]
+                domain_id,
                 // SPDX-SnippetBegin
                 // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
                 // SPDX-License-Identifier: LicenseRef-SEL
@@ -234,6 +240,8 @@ impl Server {
                     revision_account,
                     credential_version: 0,
                     account_id,
+                    #[cfg(not(feature = "enterprise"))]
+                    domain_id: Some(domain_id.document_id()),
                     // SPDX-SnippetBegin
                     // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
                     // SPDX-License-Identifier: LicenseRef-SEL
@@ -635,6 +643,11 @@ impl AccessToken {
             .chain(self.inner.access_to.iter().map(|a| &a.account_id))
     }
 
+    #[cfg(not(feature = "enterprise"))]
+    pub fn domain_id(&self) -> Option<u32> {
+        self.inner.domain_id
+    }
+
     pub fn member_ids(&self) -> impl Iterator<Item = u32> {
         [self.inner.account_id]
             .into_iter()
@@ -770,6 +783,8 @@ impl AccessToken {
                 let inner = AccessTokenInner {
                     scopes: scopes.into_boxed_slice(),
                     account_id: old_inner.account_id,
+                    #[cfg(not(feature = "enterprise"))]
+                    domain_id: old_inner.domain_id,
                     // SPDX-SnippetBegin
                     // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
                     // SPDX-License-Identifier: LicenseRef-SEL
@@ -981,6 +996,8 @@ impl AccessToken {
             revocation_epoch: RevocationEpoch::default(),
             inner: Arc::new(AccessTokenInner {
                 account_id,
+                #[cfg(not(feature = "enterprise"))]
+                domain_id: None,
                 // SPDX-SnippetBegin
                 // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
                 // SPDX-License-Identifier: LicenseRef-SEL
@@ -1079,6 +1096,8 @@ impl AccessTokenInner {
     pub fn new_admin() -> Self {
         AccessTokenInner {
             account_id: RECOVERY_ADMIN_ID,
+            #[cfg(not(feature = "enterprise"))]
+            domain_id: None,
             // SPDX-SnippetBegin
             // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
             // SPDX-License-Identifier: LicenseRef-SEL

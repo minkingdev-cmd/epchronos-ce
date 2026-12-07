@@ -32,6 +32,8 @@ use groupware::{
 };
 use http_proto::HttpResponse;
 use hyper::StatusCode;
+#[cfg(not(feature = "enterprise"))]
+use registry::schema::enums::Permission;
 use std::str::FromStr;
 use store::{
     ahash::AHashMap,
@@ -89,6 +91,16 @@ impl CalendarFreebusyRequestHandler for Server {
             .await?
             .into_owned_uri()?;
         let account_id = resource_.account_id;
+        #[cfg(not(feature = "enterprise"))]
+        if !access_token.has_permission(Permission::Impersonate)
+            && self
+                .try_account(account_id)
+                .await
+                .caused_by(trc::location!())?
+                .is_none_or(|account| !account.is_same_tenant(access_token))
+        {
+            return Err(DavError::Code(StatusCode::NOT_FOUND));
+        }
         let has_account_access = access_token.has_access(account_id, resource_.collection);
         let access_error = if has_account_access {
             StatusCode::NOT_FOUND

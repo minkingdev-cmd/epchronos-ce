@@ -466,7 +466,7 @@ impl DavAclHandler for Server {
                     ))
                 })?;
 
-            #[cfg_attr(not(feature = "enterprise"), allow(unused_variables))]
+            #[cfg(feature = "enterprise")]
             let grantee = self
                 .try_account(principal_id)
                 .await
@@ -477,6 +477,19 @@ impl DavAclHandler for Server {
                         BaseCondition::RecognizedPrincipal,
                     ))
                 })?;
+            #[cfg(not(feature = "enterprise"))]
+            if collection != Collection::Calendar
+                && self
+                    .try_account(principal_id)
+                    .await
+                    .caused_by(trc::location!())?
+                    .is_none()
+            {
+                return Err(DavError::Condition(DavErrorCondition::new(
+                    StatusCode::FORBIDDEN,
+                    BaseCondition::RecognizedPrincipal,
+                )));
+            }
 
             // SPDX-SnippetBegin
             // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
@@ -529,6 +542,19 @@ impl DavAclHandler for Server {
             });
         }
 
+        #[cfg(not(feature = "enterprise"))]
+        if collection == Collection::Calendar
+            && self
+                .invalid_calendar_grantee(access_token, owner_id, &grants)
+                .await
+                .caused_by(trc::location!())?
+                .is_some()
+        {
+            return Err(DavError::Condition(DavErrorCondition::new(
+                StatusCode::FORBIDDEN,
+                BaseCondition::AllowedPrincipal,
+            )));
+        }
         Ok(grants)
     }
 

@@ -41,11 +41,30 @@ impl Server {
     }
 
     pub async fn synchronize_group(&self, group: directory::Group) -> trc::Result<u32> {
-        Box::pin(self.sync_group(group)).await
+        Box::pin(self.sync_group(group, false)).await
     }
 
     async fn sync_account(&self, account: directory::Account) -> trc::Result<AccountWithId> {
         let (local, domain) = self.validate_address(&account.email).await?;
+        // The OIDC tenant namespace must resolve to primary identities, not aliases.
+        let oidc_identity = account.email.rsplit_once('@').and_then(|(_, name)| {
+            name.strip_prefix('t')
+                .and_then(|name| name.strip_suffix(".epchronos.internal"))
+                .filter(|tid| !tid.is_empty() && tid.bytes().all(|c| c.is_ascii_digit()))
+                .filter(|_| {
+                    self.get_directory_for_cached_domain(&domain)
+                        .is_some_and(|directory| {
+                            matches!(directory.as_ref(), directory::Directory::OpenId(_))
+                        })
+                })
+                .map(|_| name)
+        });
+        let primary_only = oidc_identity.is_some();
+        if oidc_identity.is_some_and(|name| name != domain.name()) {
+            return Err(trc::AuthEvent::Failed
+                .into_err()
+                .details("OIDC tenant domain must be a primary domain"));
+        }
 
         match self
             .account_id_from_parts(local, domain.id)
@@ -65,6 +84,18 @@ impl Server {
                             .ctx(trc::Key::AccountName, account.email.clone())
                             .ctx(trc::Key::AccountId, account_id)
                     })?;
+                if primary_only
+                    && !matches!(
+                        &current_account.inner,
+                        ObjectInner::Account(current)
+                            if matches!(current.as_ref(), Account::User(user)
+                                if user.name == local && user.domain_id.document_id() == domain.id)
+                    )
+                {
+                    return Err(trc::AuthEvent::Failed
+                        .into_err()
+                        .details("OIDC identity does not match a primary user account"));
+                }
                 // SPDX-SnippetBegin
                 // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
                 // SPDX-License-Identifier: LicenseRef-SEL
@@ -131,10 +162,13 @@ impl Server {
                     let mut member_group_ids = Vec::with_capacity(groups.len());
                     for email in groups {
                         member_group_ids.push(
-                            self.synchronize_group(directory::Group {
-                                email,
-                                ..Default::default()
-                            })
+                            self.sync_group(
+                                directory::Group {
+                                    email,
+                                    ..Default::default()
+                                },
+                                primary_only,
+                            )
                             .await
                             .caused_by(trc::location!())?
                             .into(),
@@ -244,10 +278,13 @@ impl Server {
                 let mut member_group_ids = Vec::new();
                 for email in account.groups.unwrap_or_default() {
                     member_group_ids.push(
-                        self.synchronize_group(directory::Group {
-                            email,
-                            ..Default::default()
-                        })
+                        self.sync_group(
+                            directory::Group {
+                                email,
+                                ..Default::default()
+                            },
+                            primary_only,
+                        )
                         .await
                         .caused_by(trc::location!())?
                         .into(),
@@ -305,7 +342,7 @@ impl Server {
         }
     }
 
-    async fn sync_group(&self, group: directory::Group) -> trc::Result<u32> {
+    async fn sync_group(&self, group: directory::Group, primary_only: bool) -> trc::Result<u32> {
         let (local, domain) = self.validate_address(&group.email).await?;
 
         match self
@@ -313,6 +350,22 @@ impl Server {
             .await
             .caused_by(trc::location!())?
         {
+            Some(account_id) if primary_only => {
+                let current = self
+                    .registry()
+                    .object::<Account>(account_id.into())
+                    .await
+                    .caused_by(trc::location!())?;
+                if matches!(current, Some(Account::Group(group))
+                    if group.name == local && group.domain_id.document_id() == domain.id)
+                {
+                    Ok(account_id)
+                } else {
+                    Err(trc::AuthEvent::Failed
+                        .into_err()
+                        .details("OIDC group does not match a primary group account"))
+                }
+            }
             Some(account_id) if group.description.is_none() && group.email_aliases.is_empty() => {
                 match self
                     .try_account(account_id)

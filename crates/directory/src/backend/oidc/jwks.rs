@@ -277,6 +277,7 @@ pub(crate) async fn fetch_jwks(
 fn validation(algorithm: Algorithm, issuers: &[String]) -> Validation {
     let mut validation = Validation::new(algorithm);
     validation.validate_aud = false;
+    validation.validate_nbf = true;
     validation.set_issuer(issuers);
     validation.set_required_spec_claims(&REQUIRED_CLAIMS);
     validation.leeway = VALIDATION_LEEWAY;

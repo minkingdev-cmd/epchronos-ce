@@ -77,6 +77,17 @@ impl PrincipalPropFind for Server {
                     response.set_namespace(property.namespace());
                 }
                 for account_id in account_ids {
+                    #[cfg(not(feature = "enterprise"))]
+                    if !access_token.has_permission(Permission::Impersonate)
+                        && !access_token.has_permission(Permission::SysAccountQuery)
+                        && self
+                            .try_account(account_id)
+                            .await
+                            .caused_by(trc::location!())?
+                            .is_none_or(|account| !account.is_same_tenant(access_token))
+                    {
+                        continue;
+                    }
                     response.add_response(Response::new_propstat(
                         self.owner_href(&access_account_info, account_id)
                             .await
@@ -130,7 +141,11 @@ impl PrincipalPropFind for Server {
                 continue;
             };
             if !account.is_same_tenant(access_token)
-                && !access_token.is_member(account_id)
+                && !(if cfg!(feature = "enterprise") {
+                    access_token.is_member(account_id)
+                } else {
+                    access_token.has_permission(Permission::Impersonate)
+                })
                 && !access_token.has_permission(Permission::SysAccountQuery)
             {
                 continue;
@@ -445,6 +460,13 @@ pub(crate) async fn build_home_set(
                     .account(account_id)
                     .await
                     .caused_by(trc::location!())?;
+                #[cfg(not(feature = "enterprise"))]
+                if !other.is_same_tenant(access_token)
+                    && !access_token.has_permission(Permission::Impersonate)
+                    && !access_token.has_permission(Permission::SysAccountQuery)
+                {
+                    continue;
+                }
 
                 hrefs.push(Href(format!(
                     "{}/{}/",

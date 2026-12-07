@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
-use crate::api::acl::{JmapAcl, JmapRights};
+use crate::api::acl::{JmapRights, validate_calendar_grantees};
 use crate::api::metadata::{
     MetadataAccess, MetadataPatches, MetadataTarget, MetadataType, MetadataWriter, ObjectMetadata,
     PreparedMetadata, is_empty_update, reject_uncommitted,
@@ -204,11 +204,19 @@ impl CalendarSet for Server {
                     response.not_created.append(id, err);
                     continue 'create;
                 }
-                if let Err(err) = self
-                    .acl_validate(access_token, account_id, &calendar.acls, &[] as &[AclGrant])
-                    .await
+                if let Err(err) = validate_calendar_grantees(
+                    self,
+                    access_token,
+                    account_id,
+                    &calendar.acls,
+                    &[] as &[AclGrant],
+                )
+                .await
                 {
-                    response.not_created.append(id, err.into());
+                    response.not_created.append(
+                        id,
+                        SetError::from(err).with_property(CalendarProperty::ShareWith),
+                    );
                     continue 'create;
                 }
             }
@@ -407,16 +415,19 @@ impl CalendarSet for Server {
                     response.not_updated.append(id, err);
                     continue 'update;
                 }
-                if let Err(err) = self
-                    .acl_validate(
-                        access_token,
-                        account_id,
-                        &new_calendar.acls,
-                        &calendar.inner.acls,
-                    )
-                    .await
+                if let Err(err) = validate_calendar_grantees(
+                    self,
+                    access_token,
+                    account_id,
+                    &new_calendar.acls,
+                    &calendar.inner.acls,
+                )
+                .await
                 {
-                    response.not_updated.append(id, err.into());
+                    response.not_updated.append(
+                        id,
+                        SetError::from(err).with_property(CalendarProperty::ShareWith),
+                    );
                     continue 'update;
                 }
             }

@@ -24,7 +24,7 @@ use registry::schema::{
     structs::MailingList,
 };
 use std::{future::Future, sync::Arc};
-use store::roaring::RoaringBitmap;
+use store::{registry::RegistryQuery, roaring::RoaringBitmap};
 use trc::AddContext;
 use types::id::Id;
 
@@ -77,20 +77,22 @@ impl PrincipalGet for Server {
                 let limit = self.core.jmap.get_max_objects.saturating_add(1);
                 let accounts = self
                     .registry()
-                    .query::<RoaringBitmap>(
+                    .query::<RoaringBitmap>(scope_account_query(
                         directory_query(ObjectType::Account, access_token).with_limit(limit),
-                    )
+                        access_token,
+                    ))
                     .await
                     .caused_by(trc::location!())?;
                 let lists =
                     if self.core.groupware.list_mailing_lists && accounts.len() < limit as u64 {
-                        self.registry()
-                            .query::<RoaringBitmap>(
-                                directory_query(ObjectType::MailingList, access_token)
-                                    .with_limit(limit),
-                            )
-                            .await
-                            .caused_by(trc::location!())?
+                        query_visible_mailing_lists(
+                            self,
+                            access_token,
+                            directory_query(ObjectType::MailingList, access_token),
+                            Some(limit),
+                        )
+                        .await
+                        .caused_by(trc::location!())?
                     } else {
                         RoaringBitmap::new()
                     };
@@ -103,10 +105,24 @@ impl PrincipalGet for Server {
                     self.core.jmap.get_max_objects,
                 )?
             }
-            None => all_ids(
-                access_token.all_ids().map(Into::into),
-                self.core.jmap.get_max_objects,
-            )?,
+            None => {
+                #[cfg(not(feature = "enterprise"))]
+                let ids = {
+                    let mut ids = Vec::new();
+                    for id in access_token.all_ids() {
+                        if self.visible_principal(access_token, id).await?.is_some() {
+                            ids.push(id);
+                            if ids.len() > self.core.jmap.get_max_objects {
+                                break;
+                            }
+                        }
+                    }
+                    ids.into_iter()
+                };
+                #[cfg(feature = "enterprise")]
+                let ids = access_token.all_ids();
+                all_ids(ids.map(Into::into), self.core.jmap.get_max_objects)?
+            }
         };
         let has_availability_permission =
             access_token.has_permission(Permission::JmapPrincipalGetAvailability);
@@ -206,6 +222,9 @@ impl PrincipalGet for Server {
                                     Value::Bool(
                                         has_availability_permission
                                             && (can_query_accounts
+                                                || (cfg!(not(feature = "enterprise"))
+                                                    && access_token
+                                                        .has_permission(Permission::Impersonate))
                                                 || principal.is_same_tenant(access_token)),
                                     ),
                                 ),
@@ -259,6 +278,12 @@ impl PrincipalGet for Server {
             return Ok(None);
         }
         // SPDX-SnippetEnd
+        #[cfg(not(feature = "enterprise"))]
+        if !can_query_other_tenants(access_token)
+            && access_token.domain_id() != Some(list.domain_id.document_id())
+        {
+            return Ok(None);
+        }
         let Some(domain) = self
             .domain_by_id(list.domain_id.document_id())
             .await
@@ -300,8 +325,76 @@ impl PrincipalGet for Server {
             })
         });
         // SPDX-SnippetEnd
+        #[cfg(not(feature = "enterprise"))]
+        let account = account.map(|account| {
+            account.filter(|account| {
+                can_query_other_tenants(access_token) || account.is_same_tenant(access_token)
+            })
+        });
         account
     }
+}
+
+pub(super) fn scope_account_query(
+    query: RegistryQuery,
+    access_token: &AccessToken,
+) -> RegistryQuery {
+    #[cfg(not(feature = "enterprise"))]
+    if !can_query_other_tenants(access_token) {
+        return match access_token.domain_id() {
+            Some(domain_id) => {
+                query.equal(registry::schema::prelude::Property::DomainId, domain_id)
+            }
+            None => query.with_limit(0),
+        };
+    }
+    #[cfg(feature = "enterprise")]
+    let _ = access_token;
+    query
+}
+
+pub(super) async fn query_visible_mailing_lists(
+    server: &Server,
+    access_token: &AccessToken,
+    query: RegistryQuery,
+    limit: Option<usize>,
+) -> trc::Result<RoaringBitmap> {
+    #[cfg(not(feature = "enterprise"))]
+    if !can_query_other_tenants(access_token) {
+        let mut visible = RoaringBitmap::new();
+        let Some(domain_id) = access_token.domain_id() else {
+            return Ok(visible);
+        };
+        // MailingList has no DomainId search index; filter before applying the limit.
+        for list_id in server.registry().query::<RoaringBitmap>(query).await? {
+            if server.try_list(list_id).await?.is_some_and(|list| {
+                list.addresses
+                    .first()
+                    .is_some_and(|address| address.domain_id == domain_id)
+            }) {
+                visible.insert(list_id);
+                if limit.is_some_and(|limit| visible.len() == limit as u64) {
+                    break;
+                }
+            }
+        }
+        return Ok(visible);
+    }
+    #[cfg(feature = "enterprise")]
+    let _ = access_token;
+    server
+        .registry()
+        .query(match limit {
+            Some(limit) => query.with_limit(limit),
+            None => query,
+        })
+        .await
+}
+
+#[cfg(not(feature = "enterprise"))]
+pub(super) fn can_query_other_tenants(access_token: &AccessToken) -> bool {
+    access_token.has_permission(Permission::SysAccountQuery)
+        || access_token.has_permission(Permission::Impersonate)
 }
 
 #[derive(Default)]

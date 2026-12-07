@@ -131,37 +131,31 @@ impl OpenIdDirectory {
         let access = self.token_access(client_claim(&claims)?, token_scopes(&claims), ctx)?;
         let expires_at = claims.get("exp").and_then(Value::as_u64);
 
-        let username = self.resolve_username(&claims);
-        let missing_username = is_claim_missing(&claims, Some(&self.config.claim_username));
-        if (username.is_err()
-            || missing_username
-            || is_claim_missing(&claims, self.config.claim_name.as_deref())
+        let (username, domain) = resolve_jwt_identity(&claims)?;
+        if (is_claim_missing(&claims, self.config.claim_name.as_deref())
             || is_claim_missing(&claims, self.config.claim_groups.as_deref()))
             && let Some(endpoint) = self.discovery.document.userinfo_endpoint.as_deref()
+            && let Ok(Value::Object(userinfo)) = self.fetch_userinfo(endpoint, token).await
+            && let Value::Object(base) = &mut claims
         {
-            match self.fetch_userinfo(endpoint, token).await {
-                Ok(Value::Object(userinfo)) => {
-                    if let Value::Object(base) = &mut claims {
-                        for (key, value) in userinfo {
-                            if base.get(&key).is_none_or(Value::is_null) {
-                                base.insert(key, value);
-                            }
-                        }
-                    }
+            for (key, value) in userinfo {
+                if base.get(&key).is_none_or(Value::is_null) {
+                    base.insert(key, value);
                 }
-                Ok(_) => {}
-                Err(err) if username.is_err() => return Err(err),
-                Err(_) => {}
             }
         }
-
-        let username = match username {
-            Ok(username) if !missing_username => username,
-            _ => self.resolve_username(&claims)?,
-        };
+        let groups = self
+            .claim_groups(&claims)
+            .map(|groups| {
+                groups
+                    .into_iter()
+                    .map(|group| qualify_jwt_group(group, &domain))
+                    .collect()
+            })
+            .transpose()?;
 
         Ok(ExternalToken {
-            account: self.build_account(username, &claims),
+            account: self.build_account(username, groups, &claims),
             access,
             expires_at,
         })
@@ -190,7 +184,7 @@ impl OpenIdDirectory {
                 let claims = self.fetch_userinfo(endpoint, token).await?;
                 let username = self.resolve_username(&claims)?;
                 Ok(ExternalToken {
-                    account: self.build_account(username, &claims),
+                    account: self.build_opaque_account(username, &claims),
                     access,
                     expires_at: None,
                 })
@@ -274,7 +268,7 @@ impl OpenIdDirectory {
         let username = self.resolve_username(&claims)?;
 
         Ok(ExternalToken {
-            account: self.build_account(username, &claims),
+            account: self.build_opaque_account(username, &claims),
             access,
             expires_at: claims.get("exp").and_then(Value::as_u64),
         })
@@ -373,26 +367,33 @@ impl OpenIdDirectory {
             .map_err(|e| OidcError::Config(format!("UserInfo JSON parse error: {e}")))
     }
 
-    fn build_account(&self, email: String, claims: &Value) -> Account {
+    fn claim_groups(&self, claims: &Value) -> Option<Vec<String>> {
+        self.config
+            .claim_groups
+            .as_ref()
+            .and_then(|groups_claim| claims.get(groups_claim))
+            .and_then(extract_string_list)
+    }
+
+    fn build_opaque_account(&self, email: String, claims: &Value) -> Account {
+        let groups = self.claim_groups(claims).map(|groups| {
+            groups
+                .into_iter()
+                .map(|group| match &self.config.username_domain {
+                    Some(domain) if !group.contains('@') => format!("{group}@{domain}"),
+                    _ => group,
+                })
+                .collect()
+        });
+        self.build_account(email, groups, claims)
+    }
+
+    fn build_account(&self, email: String, groups: Option<Vec<String>>, claims: &Value) -> Account {
         Account {
             email,
             email_aliases: Vec::new(),
             secret: None,
-            groups: self
-                .config
-                .claim_groups
-                .as_ref()
-                .and_then(|groups_claim| claims.get(groups_claim))
-                .and_then(extract_string_list)
-                .map(|groups| {
-                    groups
-                        .into_iter()
-                        .map(|group| match &self.config.username_domain {
-                            Some(domain) if !group.contains('@') => format!("{group}@{domain}"),
-                            _ => group,
-                        })
-                        .collect()
-                }),
+            groups,
             description: self
                 .config
                 .claim_name
@@ -427,6 +428,31 @@ impl OpenIdDirectory {
         Err(OidcError::AuthorizationFailed(
             "Could not determine a valid email address for account".to_string(),
         ))
+    }
+}
+
+fn resolve_jwt_identity(claims: &Value) -> Result<(String, String), OidcError> {
+    let sub = claims
+        .get("sub")
+        .and_then(Value::as_str)
+        .filter(|sub| !sub.is_empty() && !sub.contains('@'))
+        .ok_or_else(|| {
+            OidcError::AuthorizationFailed("Missing or invalid sub claim".to_string())
+        })?;
+    let tid = claims.get("tid").and_then(Value::as_u64).ok_or_else(|| {
+        OidcError::AuthorizationFailed("Missing or invalid tid claim".to_string())
+    })?;
+    let domain = format!("t{tid}.epchronos.internal");
+    Ok((format!("{sub}@{domain}"), domain))
+}
+
+fn qualify_jwt_group(group: String, domain: &str) -> Result<String, OidcError> {
+    if group.contains('@') {
+        Err(OidcError::AuthorizationFailed(
+            "Group claim contains a qualified name".to_string(),
+        ))
+    } else {
+        Ok(format!("{group}@{domain}"))
     }
 }
 
@@ -534,6 +560,64 @@ fn extract_string_list(value: &Value) -> Option<Vec<String>> {
 
 fn is_claim_missing(claims: &Value, claim: Option<&str>) -> bool {
     claim.is_some_and(|claim| claims.get(claim).is_none_or(Value::is_null))
+}
+
+#[cfg(test)]
+mod jwt_identity_tests {
+    use super::{qualify_jwt_group, resolve_jwt_identity};
+    use serde_json::json;
+
+    #[test]
+    fn maps_subject_and_numeric_tenant_ignoring_email_and_username() {
+        let (username, domain) = resolve_jwt_identity(&json!({
+            "sub": "subject", "tid": 32, "email": "other@example.org",
+            "preferred_username": "other"
+        }))
+        .unwrap();
+        assert_eq!(username, "subject@t32.epchronos.internal");
+        assert_eq!(domain, "t32.epchronos.internal");
+        assert_eq!(
+            resolve_jwt_identity(&json!({"sub": "subject", "tid": 0}))
+                .unwrap()
+                .0,
+            "subject@t0.epchronos.internal"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_subjects_without_falling_back_to_email() {
+        for claims in [
+            json!({"tid": 32, "email": "other@example.org"}),
+            json!({"sub": "", "tid": 32}),
+            json!({"sub": "subject@example.org", "tid": 32}),
+            json!({"sub": 42, "tid": 32}),
+        ] {
+            assert!(resolve_jwt_identity(&claims).is_err(), "{claims}");
+        }
+    }
+
+    #[test]
+    fn rejects_missing_and_non_integer_tenant_ids() {
+        for claims in [
+            json!({"sub": "subject"}),
+            json!({"sub": "subject", "tid": "32"}),
+            json!({"sub": "subject", "tid": -32}),
+            json!({"sub": "subject", "tid": 32.5}),
+            json!({"sub": "subject", "tid": 32.0}),
+        ] {
+            assert!(resolve_jwt_identity(&claims).is_err(), "{claims}");
+        }
+    }
+
+    #[test]
+    fn qualifies_groups_and_rejects_qualified_names() {
+        let (_, domain) = resolve_jwt_identity(&json!({"sub": "subject", "tid": 32})).unwrap();
+        assert_eq!(
+            qualify_jwt_group("group".to_string(), &domain).unwrap(),
+            "group@t32.epchronos.internal"
+        );
+        assert!(qualify_jwt_group("group@other.example".to_string(), &domain).is_err());
+    }
 }
 
 #[cfg(all(test, stalwart_tests))]
