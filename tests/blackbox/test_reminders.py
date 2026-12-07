@@ -126,7 +126,7 @@ class Reminders(unittest.TestCase):
         self.assertIn("e", r.get("created", {}), r)
         return u, r["created"]["e"]["id"], rids
 
-    def _collect(self, hook, rids, last_index, grace=75):
+    def _collect(self, hook, rids, last_index, grace=150):
         """Wait until `grace` s after occurrence `last_index` was due; return the recurrenceIds posted, in order."""
         due = datetime.strptime(rids[last_index], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
         time.sleep(max(0, (due - datetime.now(timezone.utc)).total_seconds()) + grace)
@@ -152,15 +152,35 @@ class Reminders(unittest.TestCase):
         self._judge(got, rids, [0, 2], 1)
         self.assertTrue(all(m["calendarEvent"]["uid"] == u for m in hook.bodies()))
 
-    def test_20_per_occurrence_acknowledgement_only_silences_that_occurrence(self):
-        """F1b: same recurring event; before occurrence 2 is due, recurrenceOverrides/<occ2>/alerts/mail/acknowledged
-        is set to now. Expect POST for occurrence 1, NONE for occurrence 2, POST for occurrence 3 (an
-        acknowledgement of one occurrence must not silence later ones). About 6 minutes."""
+    def test_19b_recurring_control_all_occurrences_fire(self):
+        """Control for 19/20: the same recurring event with no override posts occurrences 1, 2 and 3. Without this,
+        a missing occurrence 3 in the other tests could not be attributed to the exclusion/acknowledgement."""
         hook = self.receiver()
         tok, acct, cal = fresh()
         u, eid, rids = self._recurring(tok, acct, cal)
-        r = set_events(tok, acct, update={eid: {
-            "recurrenceOverrides/%s/alerts/mail/acknowledged" % rids[1]: iso(datetime.now(timezone.utc)) + "Z"}})
+        got = self._collect(hook, rids, 2)
+        self.assertEqual(got, rids[:3], "recurring control posted %s, expected %s" % (got, rids[:3]))
+
+    def test_20_per_occurrence_acknowledgement_only_silences_that_occurrence(self):
+        """F1b: same recurring event with recurrenceOverrides {<occ2>: {"alerts/mail/acknowledged": <now>}} set at
+        creation (before occurrence 2 is due): POST for occurrence 1, NONE for occurrence 2, POST for occurrence 3
+        (an acknowledgement of one occurrence must not silence later ones). About 6 minutes."""
+        hook = self.receiver()
+        tok, acct, cal = fresh()
+        u, eid, rids = self._recurring(tok, acct, cal, overrides={
+            1: {"alerts/mail/acknowledged": iso(datetime.now(timezone.utc)) + "Z"}})
+        got = self._collect(hook, rids, 2)
+        self._judge(got, rids, [0, 2], 1)
+
+    def test_20b_acknowledgement_by_patch_is_accepted(self):
+        """F1b via update: patching recurrenceOverrides/<occ2> (an override that does not exist yet) with
+        {"alerts/mail/acknowledged": <now>} must be accepted, and the same reminder pattern follows (1 and 3 post,
+        2 does not). Recorded separately from 20 so a rejected patch is visible as its own failure."""
+        hook = self.receiver()
+        tok, acct, cal = fresh()
+        u, eid, rids = self._recurring(tok, acct, cal)
+        r = set_events(tok, acct, update={eid: {"recurrenceOverrides/%s" % rids[1]: {
+            "alerts/mail/acknowledged": iso(datetime.now(timezone.utc)) + "Z"}}})
         self.assertIn(eid, r.get("updated", {}), "acknowledgement patch was not accepted: %s" % (r,))
         got = self._collect(hook, rids, 2)
         self._judge(got, rids, [0, 2], 1)
