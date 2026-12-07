@@ -2,14 +2,25 @@
 import time
 import unittest
 
-from lib import account_id, bulk_import, call1, lessons, new_calendar, query_expanded, token, uid
+from lib import account_id, bulk_import, call1, kc_admin, lessons, new_calendar, query_expanded, secrets, token, uid
+
+
+def perf_user():
+    """Dedicated tenant-101 user, so the whole-account getAvailability query only sees this test's events and does
+    not depend on the data other tests left in alice's account (max_ical_instances)."""
+    r = kc_admin("POST", "/users", json={
+        "username": "perf", "enabled": True, "email": "perf@example.test", "emailVerified": True,
+        "firstName": "perf", "lastName": "user", "attributes": {"tid": ["101"]},
+        "credentials": [{"type": "password", "value": secrets()["user_password"], "temporary": False}]})
+    assert r.status_code in (201, 409), (r.status_code, r.text)
+    return token("perf")
 
 
 class Perf(unittest.TestCase):
     def test_19_print_latencies(self):
         """Sections 6, 7, 8: latency of the 36-lesson bulk import, the expanded semester query and
         Principal/getAvailability (printed; only correctness is asserted)."""
-        tok = token("alice")
+        tok = perf_user()
         acct = account_id(tok)
         cal = new_calendar(tok, acct)
         events, _ = lessons(cal, uid())
