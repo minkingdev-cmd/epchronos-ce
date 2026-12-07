@@ -240,3 +240,38 @@ def signature_ok(headers, body):
 
 def uid():
     return "bb-" + uuid.uuid4().hex
+
+
+def dav(tok, method, path, **kw):
+    """Minimal CalDAV request with the same Bearer token as JMAP; path is relative to the server root."""
+    h = {"Authorization": "Bearer " + tok}
+    h.update(kw.pop("headers", {}))
+    return requests.request(method, CE + path, headers=h, timeout=60, allow_redirects=False, **kw)
+
+
+def dav_calendar_path(tok, display_name):
+    """CalDAV collection href (with trailing slash) of the calendar whose displayName is display_name."""
+    import re
+    from urllib.parse import quote
+    user = quote(session(tok)["username"])
+    r = dav(tok, "PROPFIND", "/dav/cal/%s/" % user, headers={"Depth": "1", "Content-Type": "application/xml"},
+            data='<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:displayname/></d:prop></d:propfind>')
+    assert r.status_code == 207, (r.status_code, r.text[:300])
+    for href, name in re.findall(r"<D:href>([^<]*)</D:href>.*?<D:displayname>([^<]*)</D:displayname>", r.text):
+        if name == display_name:
+            return href
+    raise AssertionError("calendar %s not found over CalDAV: %s" % (display_name, r.text[:500]))
+
+
+def ics(u, summary, start="20270301T100000Z"):
+    return ("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//bb//EN\r\nBEGIN:VEVENT\r\nUID:%s\r\nDTSTAMP:20270101T000000Z\r\n"
+            "DTSTART:%s\r\nDURATION:PT1H\r\nSUMMARY:%s\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n" % (u, start, summary))
+
+
+def dav_put(tok, cal_path, u, summary, start="20270301T100000Z"):
+    return dav(tok, "PUT", "%s%s.ics" % (cal_path, u), headers={"Content-Type": "text/calendar"},
+               data=ics(u, summary, start))
+
+
+def dav_delete(tok, cal_path, u):
+    return dav(tok, "DELETE", "%s%s.ics" % (cal_path, u))
