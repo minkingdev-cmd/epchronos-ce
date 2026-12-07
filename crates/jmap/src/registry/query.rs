@@ -178,16 +178,9 @@ impl RegistryQuery for Server {
             .await
             .and_then(|response| response.build()),
 
-            ObjectType::MailRule => {
-                super::mapping::mail_rule::mail_rule_query(RegistryQueryResponse {
-                    server: self,
-                    access_token,
-                    object_type,
-                    request,
-                })
-                .await
-                .and_then(|response| response.build())
-            }
+            ObjectType::MailRule => Err(trc::JmapEvent::Forbidden
+                .into_err()
+                .details("MailRule is not available in this edition.")),
 
             ObjectType::BlockedSender => super::mapping::sender_list::sender_list_query(
                 RegistryQueryResponse {
