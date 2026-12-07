@@ -37,15 +37,9 @@ def challenge(r):
 class Dpop(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        try:
-            cls.tok, cls.key = dpop_token("alice")
-        except Exception as e:
-            raise unittest.SkipTest("Keycloak cannot issue a DPoP-bound token for client ce-test-dpop: %s" % e)
-        try:
-            wait = ce_start_time() + WARMUP - time.time()
-        except Exception as e:
-            raise unittest.SkipTest("cannot determine CE start time (needed to avoid the CE start+10 s proof "
-                                    "window): %s" % e)
+        # DPoP is required CE functionality: a setup failure is an error, never a skip.
+        cls.tok, cls.key = dpop_token("alice")
+        wait = ce_start_time() + WARMUP - time.time()
         if wait > 0:
             time.sleep(wait)
 
