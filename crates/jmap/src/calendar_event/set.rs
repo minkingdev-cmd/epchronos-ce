@@ -1699,7 +1699,7 @@ impl CalendarEventSet for Server {
                 || !response.not_destroyed.is_empty())
         {
             let not_applied = || {
-                SetError::new(SetErrorType::ValidationFailed).with_description(
+                SetError::new(SetErrorType::NotApplied).with_description(
                     "The epchronos:allOrNothing unit was aborted because an object failed validation.",
                 )
             };
