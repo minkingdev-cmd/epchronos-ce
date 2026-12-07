@@ -62,7 +62,10 @@ def get(path, tok=None, **kw):
 
 
 def session(tok):
-    r = get("/.well-known/jmap", tok)
+    # RFC 8620 discovery: /.well-known/jmap redirects (307) to the session resource.
+    d = get("/.well-known/jmap", tok)
+    assert d.status_code == 307, d.status_code
+    r = get(d.headers["Location"], tok)
     r.raise_for_status()
     return r.json()
 

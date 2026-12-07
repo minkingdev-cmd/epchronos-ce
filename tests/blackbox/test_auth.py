@@ -37,12 +37,12 @@ class Auth(unittest.TestCase):
         claims = payload(good)
         expired = ".".join([h, b64({**claims, "exp": int(time.time()) - 3600}), s])
         bad_sig = ".".join([h, p, ("A" if s[0] != "A" else "B") + s[1:]])
-        self.assertEqual(get("/.well-known/jmap", good).status_code, 200)  # server is up and accepts alice
+        self.assertEqual(get("/jmap/session", good).status_code, 200)  # server is up and accepts alice
         for name, tok in [("wrong audience", token("alice", "wrong-aud")), ("expired/tampered exp", expired),
                           ("tampered signature", bad_sig), ("missing tid", token("dave")),
                           ("unknown tenant", token("erin"))]:
             with self.subTest(name):
-                self.assertEqual(get("/.well-known/jmap", tok).status_code, 401)
+                self.assertEqual(get("/jmap/session", tok).status_code, 401)
                 self.assertEqual(jmap(tok, [("Calendar/get", {"accountId": "x"})], raw=True).status_code, 401)
 
     def test_03_no_calendar_scope_cannot_use_calendar_methods(self):
