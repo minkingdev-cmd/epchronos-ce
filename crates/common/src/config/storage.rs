@@ -6,7 +6,10 @@
 
 use coordinator::Coordinator;
 use directory::{Directories, Directory};
-use registry::schema::prelude::ObjectType;
+use registry::schema::{
+    prelude::ObjectType,
+    structs::{Authentication, Directory as DirectoryConfig},
+};
 use std::{collections::HashMap, sync::Arc};
 use store::{
     BlobStore, InMemoryStore, RegistryStore, SearchStore, Store, registry::bootstrap::Bootstrap,
@@ -32,6 +35,7 @@ pub struct Storage {
     pub coordinator: Coordinator,
     pub directory: Option<Arc<Directory>>,
     pub directories: IdMap<Directory>,
+    pub auth_config: (Authentication, Option<DirectoryConfig>),
 }
 
 impl Storage {
@@ -64,6 +68,7 @@ impl Storage {
             // SPDX-SnippetEnd
             directory: directory.default_directory,
             directories: directory.directories,
+            auth_config: directory.auth_config,
         }
     }
 }

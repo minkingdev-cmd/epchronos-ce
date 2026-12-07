@@ -22,6 +22,7 @@ use registry::{
 };
 use std::sync::Arc;
 use store::{LookupStores, registry::bootstrap::Bootstrap, write::now};
+use types::id::Id;
 
 #[cfg(feature = "enterprise")]
 use store::Store;
@@ -146,6 +147,7 @@ impl Server {
                     coordinator: storage.coordinator.clone(),
                     directory: directory.default_directory,
                     directories: directory.directories,
+                    auth_config: directory.auth_config,
                 };
 
                 // Parse tracers
@@ -167,10 +169,17 @@ impl Server {
 
                         if bootstrap.errors.is_empty() {
                             {
-                                let _change =
-                                    self.inner.cache.grant_revocations.begin_change().await;
+                                let revocations = &self.inner.cache.grant_revocations;
+                                let _change = revocations.begin_change().await;
+                                let preserves_authorisation = reload_preserves_authorisation(
+                                    &self.inner.shared_core.load(),
+                                    &core,
+                                );
                                 self.inner.shared_core.store(core.into());
-                                self.invalidate_local_auth_caches();
+                                if !preserves_authorisation {
+                                    revocations.record_all_push_access_changes();
+                                }
+                                self.clear_local_auth_caches();
                             }
                             if !self.registry().is_recovery_mode()
                                 && self
@@ -222,6 +231,31 @@ impl Server {
         bootstrap.log_notices();
         Ok(bootstrap.into())
     }
+}
+
+fn reload_preserves_authorisation(old: &Core, new: &Core) -> bool {
+    let old_security = &old.network.security;
+    let new_security = &new.network.security;
+    let same_roles = |old: &[Id], new: &[Id]| {
+        old.iter().all(|id| new.contains(id)) && new.iter().all(|id| old.contains(id))
+    };
+    // CE only uses the default directory for authentication.
+    !cfg!(feature = "enterprise")
+        && old.storage.auth_config == new.storage.auth_config
+        && old.storage.data.is_same(&new.storage.data)
+        && old.oauth.oauth_key == new.oauth.oauth_key
+        && same_roles(
+            &old_security.default_role_ids_user,
+            &new_security.default_role_ids_user,
+        )
+        && same_roles(
+            &old_security.default_role_ids_group,
+            &new_security.default_role_ids_group,
+        )
+        && same_roles(
+            &old_security.default_role_ids_admin,
+            &new_security.default_role_ids_admin,
+        )
 }
 
 impl ReloadResult {
