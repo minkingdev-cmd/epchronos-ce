@@ -41,7 +41,9 @@ def set_ok(method, args, key):
 
 
 def singleton_id(obj):
-    return call("x:%s/get" % obj, {"ids": None})["list"][0]["id"]
+    # Registry singletons use the fixed id "singleton"; an unset singleton is not returned by ids:null
+    # (crates/jmap/src/registry/get.rs:357).
+    return call("x:%s/get" % obj, {"ids": ["singleton"]})["list"][0]["id"]
 
 
 def bootstrap():
