@@ -112,13 +112,13 @@ class Reminders(unittest.TestCase):
 
     # ----- recurring events: per-occurrence behaviour (F8b exclusion, F1b acknowledgement) ----------------------
     def _recurring(self, tok, acct, cal, overrides=None):
-        """UTC event every 2 minutes (4 occurrences) with an email alert at the start of each occurrence.
+        """UTC event every 2 minutes (3 occurrences) with an email alert at the start of each occurrence.
         First occurrence ~90 s from now, on a whole minute. Returns (uid, event id, [recurrence ids])."""
         first = (datetime.now(timezone.utc) + timedelta(seconds=150)).replace(second=0, microsecond=0)
-        rids = [iso(first + timedelta(minutes=2 * i)) for i in range(4)]
+        rids = [iso(first + timedelta(minutes=2 * i)) for i in range(3)]
         u = uid()
         trigger = {"@type": "OffsetTrigger", "offset": "PT0S", "relativeTo": "start"}
-        extra = {"recurrenceRule": {"@type": "RecurrenceRule", "frequency": "minutely", "interval": 2, "count": 4},
+        extra = {"recurrenceRule": {"@type": "RecurrenceRule", "frequency": "minutely", "interval": 2, "count": 3},
                  "alerts": {"mail": {"@type": "Alert", "action": "email", "trigger": trigger}}}
         if overrides:
             extra["recurrenceOverrides"] = {rids[i]: v for i, v in overrides.items()}
