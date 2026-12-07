@@ -3,12 +3,13 @@ per-account issuer, group tenant checks, session and durable-push revocation).
 
 Specs: orchestration/ce/tasks/C2.md..C5.md, logs/R-C1.last.txt, R-C3b.last.txt, R-C4.last.txt.
 
-Method: the suite's CE starts in standalone mode (OIDC directory with claimUsername=sub, usernameDomain=t101).
-Each test switches the live directory to bound mode (claimTenant=tid) through the registry API as the recovery
+Method: the suite's CE starts in tenant-bound mode (OIDC directory with claimTenant=tid, domains tenant-a.example
+and tenant-b.example bound to 101/202; see ce/provision.py). Each test works from that bound baseline and switches the
+live directory (for example to standalone mode) through the registry API as the recovery
 admin (HTTP basic, same credentials provision.py uses), reloads (x:Action ReloadSettings) or restarts CE
 (ce/down.sh + ce/up.sh), runs, and restores the original directory configuration in tearDown.
-Bound tests use Keycloak users with tid=303 (erin, plus users created here), because domains t101/t202 may already
-hold accounts and a binding cannot be added to such a domain. A second issuer is a second Keycloak realm created
+Tests use their own domains (tenant-c/tenant-d, bound to 505/606) and Keycloak users with tid=505 created here, so they
+do not disturb the tenants used by the other suites. A second issuer is a second Keycloak realm created
 through the admin REST API. Requires the C1-C5 build; scenarios that the harness cannot set up are skipped with
 the exact reason."""
 import json
@@ -27,8 +28,10 @@ from lib import (CE, KC, Receiver, account_id, call1, ce_script, dav, event, jma
                  set_events, token, uid)
 
 REG = ["urn:ietf:params:jmap:core", "urn:stalwart:jmap"]
-BOUND_DOMAIN, BOUND_VALUE = "bound303.example", "303"
-OTHER_DOMAIN, OTHER_VALUE = "bound404.example", "404"
+BOUND_DOMAIN, BOUND_VALUE = "tenant-c.example", "505"   # created by these tests; no suite user shares this tenant
+OTHER_DOMAIN, OTHER_VALUE = "tenant-d.example", "606"
+PLAIN_DOMAIN = "standalone.example"                     # unbound domain used for standalone-mode logins
+USER = "tsa"                                            # Keycloak user (tid 505) created by setUpClass
 ISSUER_X = lib.REALM
 REALM_Y = "epchronos-test-y"
 ISSUER_Y = KC + "/realms/" + REALM_Y
@@ -86,7 +89,7 @@ def ensure_domain(name, binding):
     if d:
         return d["id"]
     r = reg("x:Domain/set", {"create": {"d": {
-        "name": name, "enable": True, "tenantBinding": binding,
+        "name": name, "enable": True, **({"tenantBinding": binding} if binding else {}),
         "certificateManagement": {"@type": "Manual"}, "dkimManagement": {"@type": "Manual"},
         "dnsManagement": {"@type": "Manual"}}}})
     assert "d" in r.get("created", {}), r
@@ -143,6 +146,7 @@ def kc_create_realm_y(user_id, username="erin"):
     # Keycloak user ids are globally unique, so the same `sub` is produced by a hardcoded-claim mapper that
     # replaces the standard sub mapper of the basic scope.
     realm["users"][0].pop("id", None)
+    realm["users"][0]["attributes"] = {"tid": [BOUND_VALUE]}
     for sc in realm["clientScopes"]:
         if sc["name"] == "basic":
             sc["protocolMappers"] = [{"name": "sub", "protocol": "openid-connect",
@@ -238,12 +242,19 @@ class Base(unittest.TestCase):
             raise unittest.SkipTest("registry admin API not reachable with the recovery admin in normal mode: %s" % e)
         cls.orig = {k: cls.dirobj.get(k) for k in ("issuerUrl", "claimTenant", "claimUsername", "usernameDomain")}
         cls.dir_id = cls.dirobj["id"]
+        kc_create_user(USER, BOUND_VALUE)
+        cls.plain_id = ensure_domain(PLAIN_DOMAIN, None)
         cls.bound_id = ensure_domain(BOUND_DOMAIN, BOUND_VALUE)
         cls.other_id = ensure_domain(OTHER_DOMAIN, OTHER_VALUE)
 
     def set_dir(self, **props):
         r = reg("x:Directory/set", {"update": {self.dir_id: props}})
         self.assertIn(self.dir_id, r.get("updated", {}), r)
+
+    def standalone_mode(self, username_domain=PLAIN_DOMAIN, claim_username="sub"):
+        """Switch the live directory to upstream-style standalone mode (no claimTenant) and reload."""
+        self.set_dir(claimTenant=None, claimUsername=claim_username, usernameDomain=username_domain)
+        reload_settings()
 
     def bound_mode(self, restart_ce=False):
         self.set_dir(claimTenant="tid")
@@ -264,7 +275,7 @@ class TenantSecurity(Base):
         """Bound mode: erin provisioned via issuer X; directory repointed to issuer Y; a Y token with the same
         sub and tid gets 401 and no account is created."""
         self.bound_mode()
-        tx = token("erin")
+        tx = token(USER)
         self.assertTrue(is_allowed(tx), "bound-mode login for erin failed")
         sub = lib.payload(tx)["sub"]
         before = accounts()
@@ -282,15 +293,17 @@ class TenantSecurity(Base):
         """x:Domain/set: change/removal of an existing binding rejected; initial binding on a domain with
         accounts rejected; creating a domain with a binding works."""
         self.bound_mode()
-        self.assertTrue(is_allowed(token("erin")))      # ensures the bound domain has an account
+        self.assertTrue(is_allowed(token(USER)))      # ensures the bound domain has an account
         _, r = reg("x:Domain/set", {"update": {self.bound_id: {"tenantBinding": "999"}}}, raw=True)
         self.assertIn(self.bound_id, r.get("notUpdated", {}), "binding change accepted: %s" % r)
         _, r = reg("x:Domain/set", {"update": {self.bound_id: {"tenantBinding": None}}}, raw=True)
         self.assertIn(self.bound_id, r.get("notUpdated", {}), "binding removal accepted: %s" % r)
-        d = domain_by_name("t101.epchronos.internal")   # unbound, holds alice/bob accounts once the suite ran
-        if d and not d.get("tenantBinding") and token("alice") and accounts():
-            _, r = reg("x:Domain/set", {"update": {d["id"]: {"tenantBinding": "7001"}}}, raw=True)
-            self.assertIn(d["id"], r.get("notUpdated", {}), "initial binding on a domain with accounts accepted: %s" % r)
+        # initial binding on an unbound domain that already has an account must be rejected
+        r = reg("x:Account/set", {"create": {"u": {"@type": "User", "name": "occupant" + uid()[3:9],
+                                                    "domainId": self.plain_id}}})
+        self.assertIn("u", r.get("created", {}), "setup: cannot create an account in the unbound domain: %s" % r)
+        _, r = reg("x:Domain/set", {"update": {self.plain_id: {"tenantBinding": "7001"}}}, raw=True)
+        self.assertIn(self.plain_id, r.get("notUpdated", {}), "initial binding on a domain with accounts accepted: %s" % r)
         name, value = "created-%s.example" % uid()[3:11], "8%d" % int(time.time())
         _, r = reg("x:Domain/set", {"create": {"n": {
             "name": name, "enable": True, "tenantBinding": value,
@@ -304,12 +317,12 @@ class TenantSecurity(Base):
         is pointed so a standalone resolution (claimUsername=sub, usernameDomain=<bound domain>) targets the bound
         account. The same user's login must NOT reach it. The test prints what actually happens."""
         self.bound_mode()
-        te = token("erin")
+        te = token(USER)
         self.assertTrue(is_allowed(te))
         bound_acct = account_id(te)
         self.set_dir(claimTenant=None, usernameDomain=BOUND_DOMAIN)
         reload_settings()
-        te2 = token("erin")
+        te2 = token(USER)
         r = sess_resp(te2)
         outcome = "HTTP %d" % r.status_code
         reached = False
@@ -321,17 +334,17 @@ class TenantSecurity(Base):
         # email resolution path
         self.set_dir(claimUsername="email", usernameDomain=None)
         reload_settings()
-        r = sess_resp(token("erin"))
+        r = sess_resp(token(USER))
         reached = r.status_code == 200 and bound_acct in r.json()["accounts"]
         print("T3 claimUsername=email ->", r.status_code, "reaches bound account:", reached)
         self.assertFalse(reached, "email-resolved login reached a tenant-bound account")
 
     def test_t4_standalone_login_unchanged(self):
-        """Tenant binding never configured: a plain OIDC login works as upstream (account <sub>@<usernameDomain>)."""
-        self.assertIsNone(self.orig["claimTenant"], "environment is not in standalone mode")
+        """Standalone mode (claimTenant unset): a plain OIDC login works as upstream, account <sub>@<usernameDomain>."""
+        self.standalone_mode()
         ta = token("alice")
         s = session(ta)
-        self.assertTrue(s["username"].startswith(lib.payload(ta)["sub"] + "@"), s["username"])
+        self.assertEqual(s["username"], lib.payload(ta)["sub"] + "@" + PLAIN_DOMAIN)
         new_calendar(ta, account_id(ta))
 
     def test_t5_opaque_token_path(self):
@@ -341,10 +354,10 @@ class TenantSecurity(Base):
                       "cannot be exercised end to end. Covered by code review (lookup.rs routing of non-JWT bearers).")
 
     def test_t6_cross_tenant_group_calendar(self):
-        """A group in tenant 303 whose member (erin) sees its calendar via CalDAV principal-match and
+        """A group in tenant 505 whose member (erin) sees its calendar via CalDAV principal-match and
         calendar-query; after the group moves to another tenant's domain the same credentials see nothing."""
         self.bound_mode()
-        te = token("erin")
+        te = token(USER)
         self.assertTrue(is_allowed(te))
         gname = "grp" + uid()[3:9]
         r = reg("x:Account/set", {"create": {"g": {"@type": "Group", "name": gname, "domainId": self.bound_id}}})
@@ -357,7 +370,7 @@ class TenantSecurity(Base):
         if my_id not in u.get("updated", {}):
             self.skipTest("cannot add erin to the group: %s" % u)
         reload_settings()
-        te = token("erin")
+        te = token(USER)
         gacct = next((k for k, v in session(te)["accounts"].items() if gname in v.get("name", "")), None)
         if not gacct:
             self.skipTest("group account is not visible in erin's JMAP session; cannot create a group calendar")
@@ -386,7 +399,7 @@ class TenantSecurity(Base):
         if gid not in r.get("updated", {}):
             self.skipTest("the server refuses to move a group to another domain: %s" % r)
         reload_settings()
-        te = token("erin")
+        te = token(USER)
         a, b = view(te, gname + "@" + OTHER_DOMAIN)
         old = view(te, gname + "@" + BOUND_DOMAIN)[1]
         print("\nT6 after move: principal-match %d, calendar-query new path %s, old path %s" % (
@@ -396,10 +409,11 @@ class TenantSecurity(Base):
             self.assertTrue(resp is None or "<D:response>" not in resp.text, "calendar-query still returns the moved group's events")
 
     def test_t7_open_websocket_and_eventsource_after_claim_tenant_enabled(self):
-        """A WebSocket (and EventSource) opened before claimTenant is enabled by a user whose tenant has no bound
-        domain (alice, tid 101): after enable + reload, the next request on the socket is denied or the socket is
+        """A WebSocket (and EventSource) opened in standalone mode (claimTenant unset) by a user whose account is in an
+        unbound domain (erin, tid 303; standalone domain standalone.example): after enable + reload, the next request on the socket is denied or the socket is
         closed; the stream is closed."""
-        ta = token("alice")
+        self.standalone_mode()      # claimTenant unset: erin (tid 303, which has no bound domain) logs in as upstream
+        ta = token("erin")
         acct = account_id(ta)
         ws = WS(ta)
         if ws.status != 101:
@@ -432,7 +446,7 @@ class TenantSecurity(Base):
         """Durable PushSubscription webhook (RFC 8620 7.2 verification) for erin; after the domain is disabled,
         an event change in erin's account must not reach the receiver."""
         self.bound_mode()
-        te = token("erin")
+        te = token(USER)
         acct = account_id(te)
         erin_name = session(te)["username"]
         hook = Receiver()

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Provision CE through the supported registry JMAP API (urn:stalwart:jmap) as the recovery admin.
 
-  provision.py bootstrap   server in bootstrap mode: x:Bootstrap/set (data store, default domain t101.epchronos.internal)
-  provision.py configure   server in recovery mode: OIDC directory, authentication, domain t202, HTTP listener
+  provision.py bootstrap   server in bootstrap mode: x:Bootstrap/set (data store, default domain default.example)
+  provision.py configure   server in recovery mode: tenant-bound OIDC directory (claimTenant), authentication,
+                            domains tenant-a.example (binding 101) and tenant-b.example (binding 202), HTTP listener
 """
 import json
 import os
@@ -49,7 +50,7 @@ def singleton_id(obj):
 def bootstrap():
     sid = singleton_id("Bootstrap")
     res = set_ok("x:Bootstrap/set", {"update": {sid: {
-        "defaultDomain": "t101.epchronos.internal",
+        "defaultDomain": "default.example",
         "defaultHostname": "localhost",
         "dataStore": {"@type": "RocksDb", "path": os.path.join(workdir, "data")},
         "directory": {"@type": "Internal"},
@@ -67,24 +68,26 @@ def configure():
         "issuerUrl": ISSUER,
         "acceptedAudiences": {"epchronos-ce": True},
         "unscopedTokens": "reject",
-        # Account name = <sub>@<usernameDomain>. The contract's <sub>@t<tid>.epchronos.internal mapping is a CE-change
-        # not yet implemented; this is the closest native configuration.
+        # Tenant-bound mode: account = <claimUsername value>@<domain whose tenantBinding equals the claimTenant value>.
         "claimUsername": "sub",
-        "usernameDomain": "t101.epchronos.internal",
+        "claimTenant": "tid",
     }}}, "d")
     dir_id = d["created"]["d"]["id"]
     sid = singleton_id("Authentication")
     set_ok("x:Authentication/set", {"update": {sid: {"directoryId": dir_id}}}, sid)
-    set_ok("x:Domain/set", {"create": {"t202": {
-        "name": "t202.epchronos.internal", "enable": True,
-        "certificateManagement": {"@type": "Manual"},
-        "dkimManagement": {"@type": "Manual"},
-        "dnsManagement": {"@type": "Manual"},
-    }}}, "t202")
+    # Bound domains are created with their binding (a binding cannot be added to a domain that already has accounts;
+    # the bootstrap default domain already holds the admin account, so it stays unbound and unused by tokens).
+    for key, name, binding in (("a", "tenant-a.example", "101"), ("b", "tenant-b.example", "202")):
+        set_ok("x:Domain/set", {"create": {key: {
+            "name": name, "enable": True, "tenantBinding": binding,
+            "certificateManagement": {"@type": "Manual"},
+            "dkimManagement": {"@type": "Manual"},
+            "dnsManagement": {"@type": "Manual"},
+        }}}, key)
     set_ok("x:NetworkListener/set", {"create": {"http": {
         "name": "http", "protocol": "http", "bind": {"127.0.0.1:18191": True}, "useTls": False, "implicitTls": False,
     }}}, "http")
-    print("configure ok: directory %s, domains t101/t202, listener 127.0.0.1:18191" % dir_id)
+    print("configure ok: directory %s, domains tenant-a (101) / tenant-b (202), listener 127.0.0.1:18191" % dir_id)
 
 
 if __name__ == "__main__":

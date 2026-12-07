@@ -19,7 +19,7 @@ and a built CE binary (default `target/debug/stalwart`). Reminder tests take 1-4
   Clients `ce-test`, `wrong-aud`, `no-cal-scope`; users alice/bob (tid 101), carol (202), dave (none), erin (303).
   Passwords are generated per run into `.run/secrets.json` (gitignored).
 - `ce/` `up.sh`/`down.sh`, `provision.py`: bootstrap mode -> `x:Bootstrap/set`; recovery mode -> OIDC directory,
-  Authentication, domain t202.epchronos.internal, HTTP listener 127.0.0.1:18191; then a normal start with
+  Authentication, tenant-bound OIDC directory (claimTenant=tid) with domains tenant-a.example (binding 101) and tenant-b.example (binding 202), HTTP listener 127.0.0.1:18191; then a normal start with
   `EPCHRONOS_REMINDER_URL`/`EPCHRONOS_REMINDER_SECRET`. State in `.run/ce/`; delete it for a fresh bootstrap.
 - `lib.py` shared helpers; `test_auth.py` (1-6), `test_surface.py` (7-9), `test_calendar.py` (10-11),
   `test_batch.py` (12-14), `test_reminders.py` (15-18), `test_perf.py` (19, prints latencies).

@@ -58,7 +58,7 @@ class Reminders(unittest.TestCase):
         m = hook.bodies()[0]
         self.assertEqual(m["schema"], "epchronos.calendar.reminder/1")
         self.assertRegex(m["id"], r"^[0-9a-f]{64}$")
-        self.assertEqual(m["tenant"], "t101.epchronos.internal")
+        self.assertEqual(m["tenant"], "tenant-a.example")
         self.assertEqual(m["recipient"], {"accountId": acct, "subject": payload(tok)["sub"]})
         self.assertEqual((m["calendarEvent"]["id"], m["calendarEvent"]["uid"], m["calendarEvent"]["title"]), (eid, u, u))
         self.assertEqual(m["alert"]["id"], "mail")
