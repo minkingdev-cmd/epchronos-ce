@@ -1006,7 +1006,7 @@ impl CalendarEventSet for Server {
                         itip_assign_organizer(&mut new_content.data.event, organizer_address)
                     });
             let has_scheduling_changes = !is_user_data_only
-                && !is_per_user_change
+                && (!is_per_user_change || is_organizer_assigned)
                 && new_content
                     .data
                     .event
