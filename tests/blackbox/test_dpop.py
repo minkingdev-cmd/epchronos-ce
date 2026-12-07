@@ -5,7 +5,8 @@ Uses the Keycloak client ce-test-dpop (dpop.bound.access.tokens=true, see keyclo
 re-imported, for example by a fresh keycloak/up.sh state, for the client to exist). The proof htu is CE's configured
 public https URL (url_https) plus the request path, NOT the URL the harness connects to (http://127.0.0.1:18191):
 default https://localhost, override with BB_DPOP_ORIGIN. CE rejects proofs with iat < CE start + 10 s, so setUpClass
-waits until CE has been up for 15 s. If Keycloak cannot issue a bound token, every test is skipped with the reason."""
+waits until CE has been up for 15 s. If Keycloak cannot issue a bound token, setUpClass fails (an error, not a skip)."""
+import re
 import time
 import unittest
 
@@ -32,6 +33,12 @@ def url(path=SESSION):
 
 def challenge(r):
     return r.headers.get("WWW-Authenticate", "")
+
+
+def dpop_challenge(r):
+    """The DPoP challenge among the (possibly several, RFC 9110 11.6.1) challenges, or ""."""
+    m = re.search(r'(?:^|,\s*)(DPoP\s+error="[^"]*"(?:\s*,\s*\w+="[^"]*")*)', challenge(r))
+    return m.group(1) if m else ""
 
 
 class Dpop(unittest.TestCase):
@@ -66,14 +73,14 @@ class Dpop(unittest.TestCase):
         self.assertEqual(first.status_code, 200, (first.status_code, challenge(first)))
         second = dget(self.tok, proof)
         self.assertEqual(second.status_code, 401)
-        self.assertTrue(challenge(second).startswith("DPoP"), challenge(second))
+        self.assertTrue(dpop_challenge(second), challenge(second))
 
     def test_d4_wrong_htu_gives_401(self):
         """A proof made for a different path is rejected with a DPoP challenge."""
         r = dget(self.tok, self.fresh(url=url("/jmap/other")))
         self.assertEqual(r.status_code, 401)
-        self.assertTrue(challenge(r).startswith("DPoP"), challenge(r))
-        self.assertIn("invalid_dpop_proof", challenge(r))
+        self.assertTrue(dpop_challenge(r), challenge(r))
+        self.assertIn('error="invalid_dpop_proof"', dpop_challenge(r))
 
     def test_d5_wrong_ath_gives_401(self):
         """A proof whose ath belongs to another access token is rejected."""
@@ -81,7 +88,7 @@ class Dpop(unittest.TestCase):
         self.assertNotEqual(other, self.tok)
         r = dget(self.tok, self.fresh(tok=other))
         self.assertEqual(r.status_code, 401)
-        self.assertTrue(challenge(r).startswith("DPoP"), challenge(r))
+        self.assertTrue(dpop_challenge(r), challenge(r))
 
     def test_d6_proof_from_other_key_gives_401(self):
         """A proof signed by a key whose thumbprint differs from cnf.jkt is rejected (otherwise valid)."""
@@ -89,7 +96,7 @@ class Dpop(unittest.TestCase):
         self.assertNotEqual(jkt(k2), jkt(self.key))
         r = dget(self.tok, self.fresh(key=k2))
         self.assertEqual(r.status_code, 401)
-        self.assertTrue(challenge(r).startswith("DPoP"), challenge(r))
+        self.assertTrue(dpop_challenge(r), challenge(r))
 
     def test_d7_unbound_token_with_dpop_scheme_gives_401(self):
         """An unbound ce-test token presented with the DPoP scheme is rejected, even with a valid-looking proof."""
