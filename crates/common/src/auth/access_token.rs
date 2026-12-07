@@ -281,17 +281,24 @@ impl Server {
     ) -> trc::Result<bool> {
         if user_domain != group_domain {
             for id in [user_domain, group_domain] {
-                if !self
-                    .registry()
-                    .object::<structs::Domain>(id)
-                    .await?
-                    .is_some_and(|domain| domain.tenant_binding.is_none())
-                {
+                if !self.domain_binding_matches(id, None).await? {
                     return Ok(false);
                 }
             }
         }
         Ok(true)
+    }
+
+    pub async fn domain_binding_matches(
+        &self,
+        domain_id: types::id::Id,
+        binding: Option<&str>,
+    ) -> trc::Result<bool> {
+        Ok(self
+            .registry()
+            .object::<structs::Domain>(domain_id)
+            .await?
+            .is_some_and(|domain| domain.tenant_binding.as_deref() == binding))
     }
 
     async fn acl_items_by_grantee(
