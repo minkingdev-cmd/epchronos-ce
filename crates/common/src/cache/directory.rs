@@ -196,7 +196,7 @@ impl Server {
                                     email,
                                     ..Default::default()
                                 },
-                                primary_only.then_some(domain.id),
+                                tenant_binding,
                             )
                             .await
                             .caused_by(trc::location!())?
@@ -326,7 +326,7 @@ impl Server {
                                 email,
                                 ..Default::default()
                             },
-                            primary_only.then_some(domain.id),
+                            tenant_binding,
                         )
                         .await
                         .caused_by(trc::location!())?
@@ -448,10 +448,10 @@ impl Server {
     async fn sync_group(
         &self,
         group: directory::Group,
-        primary_domain_id: Option<u32>,
+        tenant_binding: Option<&TenantBinding>,
     ) -> trc::Result<u32> {
         let (local, domain) = self.validate_address(&group.email).await?;
-        if primary_domain_id.is_some_and(|id| id != domain.id) {
+        if tenant_binding.is_some_and(|binding| binding.domain_id.id().document_id() != domain.id) {
             return Err(trc::AuthEvent::Failed
                 .into_err()
                 .details("OIDC group does not match the tenant domain"));
@@ -462,7 +462,7 @@ impl Server {
             .await
             .caused_by(trc::location!())?
         {
-            Some(account_id) if primary_domain_id.is_some() => {
+            Some(account_id) if tenant_binding.is_some() => {
                 let current = self
                     .registry()
                     .object::<Account>(account_id.into())
@@ -652,8 +652,14 @@ impl Server {
                     ..Default::default()
                 }));
 
-                // Serialised with a binding addition, which checks for accounts under this guard.
+                // A binding addition checks for accounts under the same guard.
                 let change = self.inner.cache.grant_revocations.begin_change().await;
+                if let Some(binding) = tenant_binding {
+                    self.assert_oidc_tenant_binding(binding, &group.email)
+                        .await?;
+                } else {
+                    self.assert_unbound_login(domain.id.into(), None).await?;
+                }
                 let result = self
                     .registry()
                     .write(RegistryWrite::insert(&account))

@@ -547,11 +547,14 @@ impl BatchBuilder {
         &mut self,
         notification_id: u64,
         notify_account_id: u32,
+        reduced: bool,
         value: impl Into<SizedSetValue>,
     ) -> &mut Self {
-        self.changed_collections
-            .get_mut_or_insert(notify_account_id)
-            .share_notification_id = Some(notification_id);
+        let changed = self
+            .changed_collections
+            .get_mut_or_insert(notify_account_id);
+        changed.share_notification_id = Some(notification_id);
+        changed.share_reduced |= reduced;
         self.set(
             ValueClass::ShareNotification {
                 notification_id,
@@ -875,10 +878,10 @@ impl BatchBuilder {
         !self.changed_collections.is_empty()
     }
 
-    pub fn has_share_notifications(&self) -> bool {
+    pub fn has_share_reductions(&self) -> bool {
         self.changed_collections
             .iter()
-            .any(|(_, changed)| changed.share_notification_id.is_some())
+            .any(|(_, changed)| changed.share_reduced)
     }
 
     pub fn ops(&self) -> &[Operation] {

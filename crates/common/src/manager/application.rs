@@ -302,19 +302,23 @@ impl WebApplications {
         } else {
             None
         };
-        let first_party_changed = first_party_ids(&self.applications.load())
-            != first_party_ids(&apps)
-            || routes.as_ref().is_some_and(|routes| {
-                first_party_prefixes(&self.routes.load()) != first_party_prefixes(routes)
-            });
+        let first_party_downgraded = first_party_inputs_removed(
+            first_party_ids(&self.applications.load()),
+            first_party_ids(&apps),
+        ) || routes.as_ref().is_some_and(|routes| {
+            first_party_inputs_removed(
+                first_party_prefixes(&self.routes.load()),
+                first_party_prefixes(routes),
+            )
+        });
         let publish = || {
             self.applications.store(Arc::new(apps));
             if let Some(routes) = routes {
                 self.routes.store(Arc::new(routes));
             }
         };
-        if first_party_changed {
-            server.publish_first_party_change(publish).await;
+        if first_party_downgraded {
+            server.publish_first_party_downgrade(publish).await;
         } else {
             publish();
         }
@@ -384,17 +388,22 @@ impl WebApplications {
     }
 }
 
-fn first_party_ids(apps: &[WebApplicationManager]) -> AHashSet<&str> {
-    apps.iter()
-        .filter_map(|app| app.oauth_client_id.as_deref())
-        .collect()
+fn first_party_ids(apps: &[WebApplicationManager]) -> impl Iterator<Item = &str> {
+    apps.iter().filter_map(|app| app.oauth_client_id.as_deref())
 }
 
-fn first_party_prefixes(routes: &AHashMap<String, Arc<AppRoutes>>) -> AHashSet<&str> {
+fn first_party_prefixes(routes: &AHashMap<String, Arc<AppRoutes>>) -> impl Iterator<Item = &str> {
     routes
         .iter()
         .filter_map(|(prefix, app)| app.oauth_client.as_ref().map(|_| prefix.as_str()))
-        .collect()
+}
+
+fn first_party_inputs_removed<'a>(
+    mut previous: impl Iterator<Item = &'a str>,
+    next: impl Iterator<Item = &'a str>,
+) -> bool {
+    let next: AHashSet<_> = next.collect();
+    previous.any(|input| !next.contains(input))
 }
 
 impl WebApplicationManager {
@@ -930,6 +939,31 @@ fn is_scope_token(scope: &str) -> bool {
         && scope
             .bytes()
             .all(|byte| matches!(byte, 0x21 | 0x23..=0x5B | 0x5D..=0x7E))
+}
+
+#[cfg(test)]
+mod first_party_tests {
+    use super::first_party_inputs_removed;
+
+    #[test]
+    fn only_removed_first_party_inputs_trigger_downgrade() {
+        assert!(!first_party_inputs_removed(
+            ["old"].into_iter(),
+            ["old"].into_iter()
+        ));
+        assert!(!first_party_inputs_removed(
+            ["old"].into_iter(),
+            ["old", "new"].into_iter()
+        ));
+        assert!(first_party_inputs_removed(
+            ["old"].into_iter(),
+            [].into_iter()
+        ));
+        assert!(first_party_inputs_removed(
+            ["old"].into_iter(),
+            ["new"].into_iter()
+        ));
+    }
 }
 
 #[cfg(all(test, stalwart_tests))]
