@@ -333,6 +333,14 @@ impl Server {
                         .into(),
                     );
                 }
+                // A binding addition checks for accounts under the same guard.
+                let change = self.inner.cache.grant_revocations.begin_change().await;
+                if let Some(binding) = tenant_binding {
+                    self.assert_oidc_tenant_binding(binding, &account.email)
+                        .await?;
+                } else {
+                    self.assert_unbound_login(domain.id.into(), None).await?;
+                }
                 let account = Object::from(Account::User(UserAccount {
                     name: local.to_string(),
                     domain_id: Id::from(domain.id),
@@ -361,12 +369,13 @@ impl Server {
                 if external_oidc {
                     self.assert_authentication_core_current()?;
                 }
-                match self
+                let result = self
                     .registry()
                     .write(RegistryWrite::insert(&account))
                     .await
-                    .caused_by(trc::location!())?
-                {
+                    .caused_by(trc::location!())?;
+                drop(change);
+                match result {
                     RegistryWriteResult::Success(id) => {
                         let mut invalidator = CacheInvalidationBuilder::default();
                         invalidator.process_create(&account);
@@ -643,12 +652,15 @@ impl Server {
                     ..Default::default()
                 }));
 
-                match self
+                // Serialised with a binding addition, which checks for accounts under this guard.
+                let change = self.inner.cache.grant_revocations.begin_change().await;
+                let result = self
                     .registry()
                     .write(RegistryWrite::insert(&account))
                     .await
-                    .caused_by(trc::location!())?
-                {
+                    .caused_by(trc::location!())?;
+                drop(change);
+                match result {
                     RegistryWriteResult::Success(id) => {
                         let mut invalidator = CacheInvalidationBuilder::default();
                         invalidator.process_create(&account);

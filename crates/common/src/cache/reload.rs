@@ -101,10 +101,11 @@ impl Server {
                 }
             }
             ObjectType::Application => {
-                self.inner.data.applications.reload(&mut bootstrap).await;
-                if bootstrap.errors.is_empty() {
-                    self.inner.data.applications.unpack_all(self, false).await;
-                }
+                self.inner
+                    .data
+                    .applications
+                    .reload_and_unpack(self, &mut bootstrap, false)
+                    .await;
             }
             _ => {
                 // Load stores
@@ -230,6 +231,14 @@ impl Server {
 
         bootstrap.log_notices();
         Ok(bootstrap.into())
+    }
+
+    pub(crate) async fn publish_first_party_change(&self, publish: impl FnOnce()) {
+        let revocations = &self.inner.cache.grant_revocations;
+        let _change = revocations.begin_change().await;
+        publish();
+        revocations.record_all_push_access_changes();
+        self.clear_local_auth_caches();
     }
 }
 
