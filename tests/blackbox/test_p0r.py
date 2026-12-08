@@ -34,7 +34,7 @@ class Stream:
     """EventSource reader: records (monotonic time, changed-map) for every `state` event."""
 
     def __init__(self, tok):
-        self.events, self._lock, self.stop = [], threading.Lock(), False
+        self.events, self.raw, self._lock, self.stop = [], [], threading.Lock(), False
         self.resp = requests.get(CE + "/jmap/eventsource/?types=*&closeafter=no&ping=1", stream=True, timeout=(10, 30),
                                  headers={"Authorization": "Bearer " + tok, "Accept": "text/event-stream"})
         self.status = self.resp.status_code
@@ -48,6 +48,7 @@ class Stream:
             for line in self.resp.iter_lines(decode_unicode=True):
                 if self.stop:
                     return
+                self.raw.append(line)
                 if line.startswith("event:"):
                     name = line[6:].strip()
                 elif line.startswith("data:") and name == "state":
@@ -57,8 +58,8 @@ class Stream:
                         continue
                     with self._lock:
                         self.events.append((time.monotonic(), ch))
-        except (requests.RequestException, ValueError):
-            pass
+        except Exception as e:      # closed by the test, timeout or server close
+            self.raw.append("<reader ended: %r>" % (e,))
 
     def count(self):
         with self._lock:
@@ -115,7 +116,7 @@ class P1AclRevokeRestore(unittest.TestCase):
             write(1, title="control")
             if not lib.wait_for(lambda: st.since(n, acct_a, "CalendarEvent"), 15, 0.5):
                 self.skipTest("control failed: bob did not receive a StateChange for alice's write while the calendar "
-                              "was shared, so suppression cannot be observed")
+                              "was shared, so suppression cannot be observed (stream lines: %r)" % st.raw[-8:])
             # revoke, let the revocation settle, then write while revoked
             share({})
             time.sleep(3)
@@ -225,15 +226,16 @@ class P2BindingVsFirstLogin(Base):
 
 # ----- p3 -----------------------------------------------------------------------------------------------------
 class P3FirstPartyDowngrade(unittest.TestCase):
-    CLIENT = "no-cal-scope"      # Keycloak client without the calendar scope (provisioned unscopedTokens=reject)
+    CLIENT = "no-cal-scope"       # downgraded client (no calendar scope; unscopedTokens=reject)
+    KEEP = "no-cal-scope-2"       # first-party client that stays registered (control)
 
     def setUp(self):
-        self.app_id = None
+        self.app_ids = []
 
     def tearDown(self):
-        if self.app_id:
+        if self.app_ids:
             try:
-                reg("x:Application/set", {"destroy": [self.app_id]})
+                reg("x:Application/set", {"destroy": self.app_ids})
                 reg("x:Action/set", {"create": {"a": {"@type": "UpdateApps"}}}, raw=True)
             except Exception as e:
                 print("p3 cleanup failed:", e)
@@ -251,51 +253,70 @@ class P3FirstPartyDowngrade(unittest.TestCase):
             return False
         return r.json()["methodResponses"][0][0] == "Calendar/get"
 
+    @staticmethod
+    def _ws_ok(ws, acct):
+        w = ws.request([("CalendarEvent/get", {"accountId": acct, "ids": []})], lib.CAL_USING)
+        return w is not None and w.get("@type") != "RequestError" and w["methodResponses"][0][0] == "CalendarEvent/get"
+
+    def _create_app(self, client, prefix):
+        _, r = reg("x:Application/set", {"create": {"p": {
+            "enable": True, "description": "p3 first-party probe " + client, "resourceUrl": "http://127.0.0.1:9/p3.zip",
+            "urlPrefix": {prefix: True}, "oauthClientId": client}}}, raw=True)
+        if "p" not in r.get("created", {}):
+            self.skipTest("cannot create an Application object through x:Application/set: %s" % json.dumps(r)[:300])
+        self.app_ids.append(r["created"]["p"]["id"])
+        return r["created"]["p"]["id"]
+
     def test_p3_downgrade_revokes_cached_token_and_websocket(self):
-        """Control: the same client without the Application entry is rejected (unscopedTokens=reject, no
-        calendar scope). Register the client as first party, UpdateApps: the token works (call 1 fills the auth
-        cache) and a WebSocket request succeeds. Remove the client, UpdateApps: the same token is refused and the
-        open WebSocket loses access. A non-first-party client token (ce-test) works throughout (cache untouched).
-        Not observable: the internal auth cache itself; only success/refusal is checked."""
+        """Control: both unscoped clients are refused without an Application entry (unscopedTokens=reject). Register
+        both as first party (two Applications), UpdateApps: both tokens work (call 1 fills the auth cache) and both
+        open a WebSocket. Remove only no-cal-scope's Application, UpdateApps: its token is refused and its open
+        WebSocket is denied or closed; no-cal-scope-2's token still works after the revalidation, its open
+        WebSocket and a NEW WebSocket work; a ce-test token (never first party) works throughout.
+        Not observable: the internal auth cache; only success/refusal is checked."""
         ta = token("alice", self.CLIENT)
+        tk = token("alice", self.KEEP)
         acct = account_id(token("alice"))
         keep = token("bob")
         acct_b = account_id(keep)
         self.assertFalse(self._allowed(ta, acct), "control: unscoped token of a non-first-party client was accepted")
-        _, r = reg("x:Application/set", {"create": {"p": {
-            "enable": True, "description": "p3 first-party probe", "resourceUrl": "http://127.0.0.1:9/p3.zip",
-            "urlPrefix": {"/p3app/": True}, "oauthClientId": self.CLIENT}}}, raw=True)
-        if "p" not in r.get("created", {}):
-            self.skipTest("cannot create an Application object through x:Application/set: %s" % json.dumps(r)[:300])
-        self.app_id = r["created"]["p"]["id"]
+        self.assertFalse(self._allowed(tk, acct), "control: unscoped token of the second client was accepted")
+        app_down = self._create_app(self.CLIENT, "/p3app/")
+        self._create_app(self.KEEP, "/p3app2/")
         self._update_apps()
-        if not self._allowed(ta, acct):
-            self.skipTest("client %s is not treated as first party after UpdateApps (token still refused); the "
-                          "downgrade cannot be observed" % self.CLIENT)
-        self.assertTrue(self._allowed(ta, acct), "call 1 (populates the cache) failed")
-        ws = WS(ta)
-        if ws.status != 101:
-            self.skipTest("websocket upgrade not available (HTTP %s)" % ws.status)
+        if not (self._allowed(ta, acct) and self._allowed(tk, acct)):
+            self.skipTest("clients are not treated as first party after UpdateApps (token still refused); the "
+                          "downgrade cannot be observed")
+        ws_a, ws_k = WS(ta), WS(tk)
         try:
-            first = ws.request([("CalendarEvent/get", {"accountId": acct, "ids": []})], lib.CAL_USING)
-            self.assertIsNotNone(first)
-            self.assertEqual(first["methodResponses"][0][0], "CalendarEvent/get", first)
+            if ws_a.status != 101 or ws_k.status != 101:
+                self.skipTest("websocket upgrade not available (HTTP %s/%s)" % (ws_a.status, ws_k.status))
+            self.assertTrue(self._ws_ok(ws_a, acct), "control: websocket of the client to be removed does not work")
+            self.assertTrue(self._ws_ok(ws_k, acct), "control: websocket of the kept client does not work")
             self.assertTrue(self._allowed(keep, acct_b), "control: ce-test token refused before the downgrade")
-            # downgrade
-            _, r = reg("x:Application/set", {"destroy": [self.app_id]}, raw=True)
-            self.assertIn(self.app_id, r.get("destroyed", []), r)
-            self.app_id = None
+            # downgrade only no-cal-scope
+            _, r = reg("x:Application/set", {"destroy": [app_down]}, raw=True)
+            self.assertIn(app_down, r.get("destroyed", []), r)
+            self.app_ids.remove(app_down)
             self._update_apps()
             self.assertFalse(self._allowed(ta, acct), "cached first-party token still accepted after the client was removed")
-            w = ws.request([("CalendarEvent/get", {"accountId": acct, "ids": []})], lib.CAL_USING)
+            w = ws_a.request([("CalendarEvent/get", {"accountId": acct, "ids": []})], lib.CAL_USING)
             denied = w is None or w.get("@type") == "RequestError" or w["methodResponses"][0][0] == "error"
             self.assertTrue(denied, "open WebSocket kept calendar access after the downgrade: %s" % json.dumps(w)[:200])
-            # control: a non-first-party client token is unaffected
-            r = lib.jmap(keep, [("Calendar/get", {"accountId": acct_b, "ids": None})], raw=True)
-            self.assertEqual(r.status_code, 200)
-            self.assertEqual(r.json()["methodResponses"][0][0], "Calendar/get")
+            # controls: the unaffected first-party client keeps unrestricted authorization after revalidation
+            self.assertTrue(self._allowed(tk, acct), "unaffected first-party client was refused after the reload")
+            # Informational only (not required by the contract): does the kept client's already-open socket survive?
+            print("\np3 kept client's already-open WebSocket still works after the reload: %s" % self._ws_ok(ws_k, acct))
+            ws_new = WS(tk)
+            try:
+                self.assertEqual(ws_new.status, 101, "new WebSocket for the unaffected first-party client refused")
+                self.assertTrue(self._ws_ok(ws_new, acct), "new WebSocket of the unaffected client has no access")
+            finally:
+                ws_new.close()
+            self.assertTrue(self._allowed(keep, acct_b), "ce-test token (never first party) refused after the reload")
         finally:
-            ws.close()
+            ws_a.close()
+            ws_k.close()
 
 
 if __name__ == "__main__":

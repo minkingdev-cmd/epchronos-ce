@@ -231,6 +231,35 @@
      }
     }
    ]
+  },
+  {
+   "clientId": "no-cal-scope-2",
+   "enabled": true,
+   "publicClient": true,
+   "directAccessGrantsEnabled": true,
+   "standardFlowEnabled": false,
+   "protocol": "openid-connect",
+   "fullScopeAllowed": false,
+   "defaultClientScopes": [
+    "basic",
+    "profile",
+    "email",
+    "epchronos-tid"
+   ],
+   "optionalClientScopes": [],
+   "protocolMappers": [
+    {
+     "name": "epchronos-ce-audience",
+     "protocol": "openid-connect",
+     "protocolMapper": "oidc-audience-mapper",
+     "config": {
+      "included.custom.audience": "epchronos-ce",
+      "id.token.claim": "false",
+      "access.token.claim": "true",
+      "introspection.token.claim": "true"
+     }
+    }
+   ]
   }
  ],
  "users": [
