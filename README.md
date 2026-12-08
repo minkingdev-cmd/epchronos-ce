@@ -269,6 +269,8 @@ The project begins with Stalwart's established open-source calendar infrastructu
 
 The capabilities described in this document represent the intended product scope and development roadmap. They should not be interpreted as a declaration that every feature has already been implemented, released, or production-validated.
 
+What v0.1 actually implements, and how each part is verified, is defined by the calendar contract: [docs/contracts/calendar-v0.1.md](docs/contracts/calendar-v0.1.md) (section 15 lists the acceptance status, accepted limitations and evidence gaps). In particular, v0.1 performs no write-time conflict detection itself: it provides availability queries and conditional writes on which an integrating client builds its conflict policy (contract sections 7 and 9). v0.1 supports single-node deployments only.
+
 ## Development Roadmap
 
 - [ ] Establish and verify the upstream baseline.
