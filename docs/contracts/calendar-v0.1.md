@@ -57,6 +57,7 @@ Decisions and open items (2026-12-07):
   - Accounts in different tenants cannot see each other: Principal/get, Principal/query, Principal/getAvailability, CalDAV principal search and free-busy return nothing for, and accept no ACL grants to, accounts outside the caller's tenant.
   - Sharing (Calendar `shareWith`, CalDAV ACL) to an account in another tenant is rejected (`SetError` `invalidProperties` on `shareWith`; CalDAV 403).
   - Cross-user isolation within a tenant is by account plus ACL (section 4). **[native]**
+  - Exception (upstream administrative semantics, retained by design): accounts holding the system permissions `SysAccountQuery` or `Impersonate` are not tenant-filtered in principal queries and CalDAV principal search. These are operator-level permissions; operators must not grant them to tenant accounts. **[native]**
 - Clients obtain the caller's `accountId` from the JMAP session (`primaryAccounts["urn:ietf:params:jmap:calendars"]`). An integrating client MUST NOT accept tenant or account ids from untrusted tool or user arguments.
 
 ## 4. Permissions (Owner / Read / Write)
