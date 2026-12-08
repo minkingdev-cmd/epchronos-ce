@@ -83,6 +83,7 @@ impl Inner {
 pub struct CacheInvalidationBuilder {
     changes: AHashSet<CacheInvalidation>,
     push_access_owners: AHashSet<u32>,
+    grantee_resolution_error: Option<trc::Error>,
     revoke_oauth_grants: Vec<u32>,
     domain_access_tokens: AHashSet<u32>,
     #[cfg(not(feature = "enterprise"))]
@@ -516,7 +517,7 @@ impl Server {
         changes: &mut CacheInvalidationBuilder,
         grantee_id: u32,
     ) {
-        changes.invalidate(CacheInvalidation::AccessToken(grantee_id));
+        changes.invalidate_push_access(grantee_id);
         let result = match self.try_account(grantee_id).await {
             Ok(Some(grantee)) if grantee.is_group_account() => self
                 .registry()
@@ -527,17 +528,17 @@ impl Server {
                 .await
                 .map(|members| {
                     for member_id in members {
-                        changes.invalidate(CacheInvalidation::AccessToken(member_id));
+                        changes.invalidate_push_access(member_id);
                     }
                 }),
             Ok(_) => Ok(()),
             Err(err) => Err(err),
         };
         if let Err(err) = result {
-            trc::error!(
+            changes.grantee_resolution_error = Some(
                 err.account_id(grantee_id)
                     .details("Failed to invalidate group member access tokens")
-                    .caused_by(trc::location!())
+                    .caused_by(trc::location!()),
             );
         }
     }
@@ -559,6 +560,11 @@ impl Server {
                         .caused_by(trc::location!())
                 );
             }
+        }
+
+        if let Some(err) = changes.grantee_resolution_error.take() {
+            self.invalidate_after_resolution_error(change).await;
+            return Err(err);
         }
 
         // SPDX-SnippetBegin

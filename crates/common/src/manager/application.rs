@@ -14,7 +14,7 @@ use crate::{
         fetch_resource,
     },
 };
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use arc_swap::ArcSwap;
 use bytes::Bytes;
 use compact_str::{CompactString, format_compact};
@@ -78,6 +78,7 @@ pub enum AppClientDocument {
 pub struct WebApplications {
     applications: ArcSwap<Vec<WebApplicationManager>>,
     routes: ArcSwap<AHashMap<String, Arc<AppRoutes>>>,
+    reload_lock: tokio::sync::Mutex<()>,
     generation: AtomicU64,
 }
 
@@ -125,6 +126,7 @@ impl WebApplications {
         Self {
             applications: ArcSwap::new(Arc::new(Vec::new())),
             routes: ArcSwap::new(Arc::new(AHashMap::new())),
+            reload_lock: tokio::sync::Mutex::new(()),
             generation: AtomicU64::new(0),
         }
     }
@@ -277,21 +279,65 @@ impl WebApplications {
     }
 
     pub async fn reload(&self, bp: &mut Bootstrap) {
+        self.applications.store(Arc::new(Self::load_apps(bp).await));
+    }
+
+    async fn load_apps(bp: &mut Bootstrap) -> Vec<WebApplicationManager> {
         let mut apps = Vec::new();
         for app in bp.list_infallible::<Application>().await {
             if app.object.enable {
                 apps.push(WebApplicationManager::new(app));
             }
         }
-        self.applications.store(Arc::new(apps));
+        apps
+    }
+
+    pub async fn reload_and_unpack(&self, server: &Server, bp: &mut Bootstrap, update: bool) {
+        // Serialize reloads so the comparison is against the state we replace.
+        // Bundle I/O must finish before taking the revocation guard.
+        let _reload = self.reload_lock.lock().await;
+        let apps = Self::load_apps(bp).await;
+        let routes = if bp.errors.is_empty() {
+            Some(self.unpack_routes(server, &apps, update).await)
+        } else {
+            None
+        };
+        let first_party_changed = first_party_ids(&self.applications.load())
+            != first_party_ids(&apps)
+            || routes.as_ref().is_some_and(|routes| {
+                first_party_prefixes(&self.routes.load()) != first_party_prefixes(routes)
+            });
+        let publish = || {
+            self.applications.store(Arc::new(apps));
+            if let Some(routes) = routes {
+                self.routes.store(Arc::new(routes));
+            }
+        };
+        if first_party_changed {
+            server.publish_first_party_change(publish).await;
+        } else {
+            publish();
+        }
     }
 
     pub async fn unpack_all(&self, server: &Server, update: bool) {
+        let routes = self
+            .unpack_routes(server, &self.applications.load(), update)
+            .await;
+        self.routes.store(Arc::new(routes));
+    }
+
+    async fn unpack_routes(
+        &self,
+        server: &Server,
+        apps: &[WebApplicationManager],
+        update: bool,
+    ) -> AHashMap<String, Arc<AppRoutes>> {
         let previous = self.routes.load_full();
         let sweep_orphans = previous.is_empty();
         let mut routes = AHashMap::with_capacity(previous.len());
 
-        for app in self.applications.load().as_ref() {
+        for app in apps {
             match app
                 .unpack(server, self.next_generation(), update, sweep_orphans)
                 .await
@@ -330,12 +376,25 @@ impl WebApplications {
             }
         }
 
-        self.routes.store(Arc::new(routes));
+        routes
     }
 
     fn next_generation(&self) -> u64 {
         self.generation.fetch_add(1, Ordering::Relaxed)
     }
+}
+
+fn first_party_ids(apps: &[WebApplicationManager]) -> AHashSet<&str> {
+    apps.iter()
+        .filter_map(|app| app.oauth_client_id.as_deref())
+        .collect()
+}
+
+fn first_party_prefixes(routes: &AHashMap<String, Arc<AppRoutes>>) -> AHashSet<&str> {
+    routes
+        .iter()
+        .filter_map(|(prefix, app)| app.oauth_client.as_ref().map(|_| prefix.as_str()))
+        .collect()
 }
 
 impl WebApplicationManager {

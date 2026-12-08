@@ -875,6 +875,12 @@ impl BatchBuilder {
         !self.changed_collections.is_empty()
     }
 
+    pub fn has_share_notifications(&self) -> bool {
+        self.changed_collections
+            .iter()
+            .any(|(_, changed)| changed.share_notification_id.is_some())
+    }
+
     pub fn ops(&self) -> &[Operation] {
         self.ops.as_slice()
     }

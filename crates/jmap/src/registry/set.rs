@@ -310,6 +310,7 @@ async fn registry_object_set(
 
         // Validate objects
         let mut tasks = Vec::new();
+        let mut binding_addition = None;
         // SPDX-SnippetBegin
         // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
         // SPDX-License-Identifier: LicenseRef-SEL
@@ -415,18 +416,10 @@ async fn registry_object_set(
                 {
                     let reason = if old.tenant_binding.is_some() {
                         Some("An existing tenant binding cannot be changed or removed")
-                    } else if !server
-                        .registry()
-                        .query::<Vec<Id>>(
-                            RegistryQuery::new(ObjectType::Account)
-                                .equal(Property::DomainId, id.id())
-                                .with_limit(1),
-                        )
-                        .await?
-                        .is_empty()
-                    {
+                    } else if domain_has_accounts(server, id).await? {
                         Some("A tenant binding cannot be added to a domain with accounts")
                     } else {
+                        binding_addition = Some(id);
                         None
                     };
                     if let Some(reason) = reason {
@@ -615,6 +608,17 @@ async fn registry_object_set(
         } else {
             None
         };
+        if let Some(id) = binding_addition
+            && domain_has_accounts(server, id).await?
+        {
+            set.failed(
+                modification,
+                SetError::invalid_properties()
+                    .with_property(Property::TenantBinding)
+                    .with_description("A tenant binding cannot be added to a domain with accounts"),
+            );
+            continue 'outer;
+        }
         let result = server.registry().write(write).await?;
 
         let object_id = match (modification, result) {
@@ -820,6 +824,18 @@ async fn registry_object_set(
     }
 
     Ok(set.into_response())
+}
+
+async fn domain_has_accounts(server: &Server, id: Id) -> trc::Result<bool> {
+    Ok(!server
+        .registry()
+        .query::<Vec<Id>>(
+            RegistryQuery::new(ObjectType::Account)
+                .equal(Property::DomainId, id.id())
+                .with_limit(1),
+        )
+        .await?
+        .is_empty())
 }
 
 async fn schedule_mx_republish(server: &Server) -> trc::Result<()> {

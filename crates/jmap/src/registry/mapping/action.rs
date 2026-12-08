@@ -256,14 +256,13 @@ pub(crate) async fn action_set(
             }
             Action::UpdateApps => {
                 let mut bp = Bootstrap::new_uninitialized(set.server.registry().clone());
-                set.server.inner.data.applications.reload(&mut bp).await;
+                set.server
+                    .inner
+                    .data
+                    .applications
+                    .reload_and_unpack(set.server, &mut bp, true)
+                    .await;
                 if bp.errors.is_empty() {
-                    set.server
-                        .inner
-                        .data
-                        .applications
-                        .unpack_all(set.server, true)
-                        .await;
                     set.server
                         .cluster_broadcast(BroadcastEvent::RegistryChange(RegistryChange::Reload(
                             ObjectType::Application,

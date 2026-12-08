@@ -4,7 +4,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
-use crate::{Server, cache::invalidate::CacheInvalidationBuilder, ipc::PushNotification};
+use crate::{
+    Server,
+    cache::{http_auth::RevocationChange, invalidate::CacheInvalidationBuilder},
+    ipc::PushNotification,
+};
 use std::time::Duration;
 use store::{
     IterateParams, Key, LogKey, Subspace, U64_LEN,
@@ -25,28 +29,33 @@ use utils::{
 
 impl Server {
     pub async fn commit_batch(&self, mut builder: BatchBuilder) -> trc::Result<AssignedIds> {
-        let mut assigned_ids = match self.store().write_batch(&mut builder).await {
-            Ok(assigned_ids) => assigned_ids,
-            Err(err) => {
-                if let Some(changes) = builder.changes() {
-                    self.invalidate_share_grantees(&changes).await;
-                }
-                return Err(err);
-            }
+        let change = if builder.has_share_notifications() {
+            Some(self.inner.cache.grant_revocations.begin_change().await)
+        } else {
+            None
         };
-        self.inner.mark_caches_stale_from(&assigned_ids);
+        let result = self.store().write_batch(&mut builder).await;
+        if let Ok(assigned_ids) = &result {
+            self.inner.mark_caches_stale_from(assigned_ids);
+        }
 
-        if let Some(hash) = builder.last_archive_hash() {
+        let hash = builder.last_archive_hash();
+        let queues = builder.queue_notify();
+        let changes = builder.changes();
+        // A failed batch can still have committed an earlier commit point.
+        if let (Some(changes), Some(change)) = (&changes, change) {
+            self.invalidate_share_grantees(changes, change).await;
+        }
+        let mut assigned_ids = result?;
+        if let Some(hash) = hash {
             assigned_ids.push_archive_hash(hash);
         }
 
-        let queues = builder.queue_notify();
         if queues != QueueNotify::default() {
             self.notify_queues(queues).await;
         }
 
-        if let Some(changes) = builder.changes() {
-            self.invalidate_share_grantees(&changes).await;
+        if let Some(changes) = changes {
             let mut group_types =
                 [Bitmap::<DataType>::default(); SyncCollection::MAX_CHANGE_GROUP as usize + 1];
 
@@ -100,7 +109,11 @@ impl Server {
         Ok(assigned_ids)
     }
 
-    async fn invalidate_share_grantees(&self, changes: &VecMap<u32, ChangedCollection>) {
+    async fn invalidate_share_grantees(
+        &self,
+        changes: &VecMap<u32, ChangedCollection>,
+        change: RevocationChange<'_>,
+    ) {
         let mut acl_changes = CacheInvalidationBuilder::default();
         for (account_id, _) in changes
             .iter()
@@ -108,7 +121,10 @@ impl Server {
         {
             self.invalidate_grantee(&mut acl_changes, *account_id).await;
         }
-        if let Err(err) = self.invalidate_caches(acl_changes).await {
+        if let Err(err) = self
+            .invalidate_caches_after_write(acl_changes, Some(change))
+            .await
+        {
             trc::error!(err.caused_by(trc::location!()));
         }
     }
