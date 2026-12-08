@@ -1,6 +1,6 @@
 # EPChronos Calendar Contract v0.1
 
-Status: **FREEZE CANDIDATE for CE-owned provisions (v0.1, 2026-12-07); final once the acceptance conditions in section 15 are met. Provisional items are marked PROVISIONAL.** Owner: EPChronos CE lead. Frozen provisions may be built against; PROVISIONAL ones may change. Verification markers: **[native, verified]** / **[CE-change, verified]** (covered by a black-box test, named by id), **[native, unverified]** / **[CE-change, unverified]** (no black-box test; code-read), **[native]** / **[CE-change]** (upstream behaviour / behaviour CE adds).
+Status: **FROZEN for CE-owned provisions (v0.1, 2026-12-07), accepted on the final build recorded in section 15. Provisional items are marked PROVISIONAL.** Owner: EPChronos CE lead. Frozen provisions may be built against; PROVISIONAL ones may change. Verification markers: **[native, verified]** / **[CE-change, verified]** (covered by a black-box test, named by id), **[native, unverified]** / **[CE-change, unverified]** (no black-box test; code-read), **[native]** / **[CE-change]** (upstream behaviour / behaviour CE adds).
 
 EPChronos CE is a vendor-independent, open-source (AGPL) calendar service. A separate proprietary product (EE) exists that builds on CE through the public interfaces in this document only; its internals are not described here. Integration with any particular identity provider or platform is defined outside this document.
 
@@ -260,3 +260,25 @@ Alarm scheduling is native and persistent: each alert is a stored task that surv
 - **Local scheduling.**
   - Invitations between local accounts are delivered natively, without mail, only if both domains are unbound or both carry the same tenantBinding.
   - Automatic responses (REFRESH answers, resource-booking replies) are queued in a separate commit after ingestion. If that enqueue fails, the response can be lost. The calendar change itself is kept.
+
+## 15. Acceptance status (v0.1 freeze, 2026-12-07)
+
+Final acceptance build: source commit `f7f3f9ce7`, built from a clean tree in the dedicated acceptance worktree and target (`cargo +stable build -p stalwart --no-default-features --features rocks`, rustc 1.100.0); binary sha256 `fc1dede40d485b9ff336036c6d83b74408f732458b299fdc1387ba87d9fcfad2`. All black-box results below were obtained on that binary unless stated.
+
+| Area (sections) | Implemented | Independent review | Black-box verified | Code-read only |
+|---|---|---|---|---|
+| Calendar-only surface (1) | CE-change | accepted | surface 7-9 (no mail ports, removed endpoints 404, no mail/contacts/sieve capabilities) | registry MailRule forbidden and no `addressbook-home-set` (reviewed, not black-box); the Exchange feature must not be enabled in CE builds |
+| Token validation, audience (2) | native + CE config | accepted | auth 1-6 (incl. wrong audience → 401) | `nbf` |
+| DPoP (2) | CE-change | accepted after fixes | d1-d8 | `iat` window, restart rule, per-key cap, WebSocket/EventSource proofs (unit tests) |
+| Tenant binding and isolation (3) | CE-change | accepted after fixes | tenant security t1-t4, t6, t7; auth; directory unit test `tenant_identity` | opaque-token binding (unit test only) |
+| Recurrence, expansion (5, 6) | native | n/a | calendar 10, 11; batch 13 | floating, all-day, midnight-crossing, `byDay`, expansion limits, per-series index limit |
+| Commit-time `ifInState`, `allOrNothing` (9) | CE-change | accepted | batch 14-14d, 14e (dedicated run: aborted-clean 1, partial 0); replace r1-r9 | allOrNothing commit-time assertion path; RocksDB-only and split-batch refusals; initialisation exception |
+| Duplicate `uid` (10) | native | n/a | batch 12, 14 | exact JMAP error type; CalDAV `no-uid-conflict` |
+| Local scheduling, no outbound email (13, 14) | CE-change | accepted after fixes | scheduling s1-s6, s3b | auto-response enqueue failure |
+| Reminders (12) | CE-change | accepted after fixes | reminders 15-20d (signature, retry, restart, exclusion, per-occurrence acknowledgement at creation and by update) | 24 h drop, id-stability edges |
+
+Accepted limitations (decided): single node only (14); the push send-boundary residual (14); conservative drop of queued notifications on authorisation change (14); loss of a local auto-response when its separate enqueue fails (14); reminder drop 24 h after due and the minimum interval between alerts of one event (12); `id` instability on domain rename or floating-trigger time-zone change (12); DPoP proofs rejected during the first 10 s after CE start, and no `cnf` visibility under UserInfo-only validation (2); guaranteed response properties limited to the standard JMAP shape (9b); the silent per-series index limit and the resulting completeness condition for strict conflict semantics (6, 9).
+
+Unresolved evidence gaps (not claimed as verified): t5 (an opaque bearer token cannot be minted by the test provider; covered by a unit test only); t8 (webhook push delivery to a local receiver is refused by the unchanged public-only egress policy for user push subscriptions, so durable webhook revocation is code-read and reviewed only); commit-stage storage I/O failure (not injectable); dual-audience token issuance (deployment prerequisite, 2).
+
+PROVISIONAL (cross-project, not frozen): the calendar scope and provider prerequisites (2); integration with EE and EPClaw, including reminder consumption.
