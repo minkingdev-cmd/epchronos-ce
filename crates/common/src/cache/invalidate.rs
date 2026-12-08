@@ -19,13 +19,17 @@ use registry::{
     },
     types::{id::ObjectId, list::List},
 };
-use store::{registry::RegistryQuery, roaring::RoaringBitmap, write::AssignedIds};
+use store::{
+    registry::RegistryQuery,
+    roaring::RoaringBitmap,
+    write::{AssignedIds, ChangedCollection},
+};
 use types::{
     collection::{Collection, SyncCollection},
     id::Id,
     type_state::DataType,
 };
-use utils::map::bitmap::Bitmap;
+use utils::map::{bitmap::Bitmap, vec_map::VecMap};
 
 const _: () = assert!(SyncCollection::MAX_CHANGE_GROUP < u32::BITS as u8);
 
@@ -487,6 +491,14 @@ impl CacheInvalidationBuilder {
         self.changes.insert(change);
     }
 
+    fn invalidate_acl_access(&mut self, id: u32, reduced: bool) {
+        if reduced {
+            self.invalidate_push_access(id);
+        } else {
+            self.invalidate(CacheInvalidation::AccessToken(id));
+        }
+    }
+
     fn invalidate_push_access(&mut self, id: u32) {
         self.push_access_owners.insert(id);
         self.invalidate(CacheInvalidation::AccessToken(id));
@@ -517,7 +529,16 @@ impl Server {
         changes: &mut CacheInvalidationBuilder,
         grantee_id: u32,
     ) {
-        changes.invalidate_push_access(grantee_id);
+        self.invalidate_acl_grantee(changes, grantee_id, true).await;
+    }
+
+    async fn invalidate_acl_grantee(
+        &self,
+        changes: &mut CacheInvalidationBuilder,
+        grantee_id: u32,
+        reduced: bool,
+    ) {
+        changes.invalidate_acl_access(grantee_id, reduced);
         let result = match self.try_account(grantee_id).await {
             Ok(Some(grantee)) if grantee.is_group_account() => self
                 .registry()
@@ -528,18 +549,51 @@ impl Server {
                 .await
                 .map(|members| {
                     for member_id in members {
-                        changes.invalidate_push_access(member_id);
+                        changes.invalidate_acl_access(member_id, reduced);
                     }
                 }),
             Ok(_) => Ok(()),
             Err(err) => Err(err),
         };
         if let Err(err) = result {
-            changes.grantee_resolution_error = Some(
-                err.account_id(grantee_id)
-                    .details("Failed to invalidate group member access tokens")
-                    .caused_by(trc::location!()),
-            );
+            let err = err
+                .account_id(grantee_id)
+                .details("Failed to invalidate group member access tokens")
+                .caused_by(trc::location!());
+            if reduced {
+                changes.grantee_resolution_error = Some(err);
+            } else {
+                trc::error!(err);
+            }
+        }
+    }
+
+    pub(crate) async fn invalidate_share_grantees(
+        &self,
+        changes: &VecMap<u32, ChangedCollection>,
+        change: Option<RevocationChange<'_>>,
+    ) {
+        let mut invalidator = CacheInvalidationBuilder::default();
+        for (account_id, changed) in changes
+            .iter()
+            .filter(|(_, changed)| changed.share_notification_id.is_some())
+        {
+            self.invalidate_acl_grantee(&mut invalidator, *account_id, changed.share_reduced)
+                .await;
+        }
+        if let Some(change) = change {
+            if let Err(err) = self
+                .invalidate_caches_after_write(invalidator, Some(change))
+                .await
+            {
+                trc::error!(err.caused_by(trc::location!()));
+            }
+        } else if !invalidator.changes.is_empty() {
+            // Additive ACL changes cannot leave an overprivileged cached token.
+            let changes: Vec<_> = invalidator.changes.into_iter().collect();
+            self.apply_local_cache_invalidations(&changes, false);
+            self.cluster_broadcast(BroadcastEvent::CacheInvalidate(changes))
+                .await;
         }
     }
 

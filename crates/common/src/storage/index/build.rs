@@ -92,7 +92,8 @@ pub(crate) fn build_index(
             for item in value.as_ref() {
                 if set {
                     batch.acl_grant(item.account_id, item.grants.bitmap.serialize());
-                    batch.log_share_notification(
+                    log_share_notification(
+                        batch,
                         notification_id,
                         item.account_id,
                         ShareNotification {
@@ -102,12 +103,13 @@ pub(crate) fn build_index(
                             old_rights: Default::default(),
                             new_rights: item.grants,
                             ..Default::default()
-                        }
-                        .into_value(object_id),
+                        },
+                        object_id,
                     );
                 } else {
                     batch.acl_revoke(item.account_id);
-                    batch.log_share_notification(
+                    log_share_notification(
+                        batch,
                         notification_id,
                         item.account_id,
                         ShareNotification {
@@ -117,8 +119,8 @@ pub(crate) fn build_index(
                             old_rights: item.grants,
                             new_rights: Default::default(),
                             ..Default::default()
-                        }
-                        .into_value(object_id),
+                        },
+                        object_id,
                     );
                 }
             }
@@ -297,7 +299,8 @@ pub(crate) fn merge_index(
                                     document_id,
                                 );
                             }
-                            batch.log_share_notification(
+                            log_share_notification(
+                                batch,
                                 notification_id,
                                 current_item.account_id,
                                 ShareNotification {
@@ -307,8 +310,8 @@ pub(crate) fn merge_index(
                                     old_rights: current_item.grants,
                                     new_rights: Default::default(),
                                     ..Default::default()
-                                }
-                                .into_value(object_id),
+                                },
+                                object_id,
                             );
                         }
                     }
@@ -329,7 +332,8 @@ pub(crate) fn merge_index(
                         }
                         if add_item {
                             batch.acl_grant(item.account_id, item.grants.bitmap.serialize());
-                            batch.log_share_notification(
+                            log_share_notification(
+                                batch,
                                 notification_id,
                                 item.account_id,
                                 ShareNotification {
@@ -339,8 +343,8 @@ pub(crate) fn merge_index(
                                     old_rights,
                                     new_rights: item.grants,
                                     ..Default::default()
-                                }
-                                .into_value(object_id),
+                                },
+                                object_id,
                             );
                         }
                     }
@@ -349,7 +353,8 @@ pub(crate) fn merge_index(
                     // Add all ACLs
                     for item in new_acl.as_ref() {
                         batch.acl_grant(item.account_id, item.grants.bitmap.serialize());
-                        batch.log_share_notification(
+                        log_share_notification(
+                            batch,
                             notification_id,
                             item.account_id,
                             ShareNotification {
@@ -359,8 +364,8 @@ pub(crate) fn merge_index(
                                 old_rights: Default::default(),
                                 new_rights: item.grants,
                                 ..Default::default()
-                            }
-                            .into_value(object_id),
+                            },
+                            object_id,
                         );
                     }
                 }
@@ -376,7 +381,8 @@ pub(crate) fn merge_index(
                                 document_id,
                             );
                         }
-                        batch.log_share_notification(
+                        log_share_notification(
+                            batch,
                             notification_id,
                             item.account_id,
                             ShareNotification {
@@ -386,8 +392,8 @@ pub(crate) fn merge_index(
                                 old_rights: item.grants,
                                 new_rights: Default::default(),
                                 ..Default::default()
-                            }
-                            .into_value(object_id),
+                            },
+                            object_id,
                         );
                     }
                 }
@@ -487,4 +493,59 @@ fn schedule_revoke_cleanup(
             status: TaskStatus::at(due as i64),
         }),
     );
+}
+
+fn log_share_notification(
+    batch: &mut BatchBuilder,
+    notification_id: u64,
+    grantee_id: u32,
+    notification: ShareNotification,
+    object_id: PendingId,
+) {
+    let reduced = notification.old_rights.bitmap & !notification.new_rights.bitmap != 0;
+    batch.log_share_notification(
+        notification_id,
+        grantee_id,
+        reduced,
+        notification.into_value(object_id),
+    );
+}
+
+#[cfg(test)]
+mod acl_tests {
+    use super::*;
+    use types::acl::Acl;
+
+    #[test]
+    fn only_acl_reductions_mark_grantees_for_cutoff() {
+        let mut batch = BatchBuilder::new();
+        let read = Bitmap::new().with_item(Acl::Read);
+        let write = Bitmap::new().with_item(Acl::AddItems);
+        let read_write = read.with_item(Acl::AddItems);
+        for (id, grantee, old_rights, new_rights) in [
+            (1, 1, Bitmap::new(), read),
+            (2, 2, read, read_write),
+            (3, 3, read_write, read),
+            (4, 4, read, Bitmap::new()),
+            (5, 5, read, write),
+            (6, 3, read, read_write), // A later restore cannot erase a reduction.
+        ] {
+            log_share_notification(
+                &mut batch,
+                id,
+                grantee,
+                ShareNotification {
+                    old_rights,
+                    new_rights,
+                    ..Default::default()
+                },
+                PendingId::Assigned(0),
+            );
+            assert_eq!(batch.has_share_reductions(), id > 2);
+        }
+
+        for (grantee, changes) in batch.changes().unwrap() {
+            assert_eq!(changes.share_reduced, grantee >= 3);
+        }
+    }
 }

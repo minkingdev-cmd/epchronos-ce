@@ -233,12 +233,18 @@ impl Server {
         Ok(bootstrap.into())
     }
 
-    pub(crate) async fn publish_first_party_change(&self, publish: impl FnOnce()) {
+    pub(crate) async fn publish_first_party_downgrade(&self, publish: impl FnOnce()) {
         let revocations = &self.inner.cache.grant_revocations;
         let _change = revocations.begin_change().await;
         publish();
-        revocations.record_all_push_access_changes();
-        self.clear_local_auth_caches();
+        // External token scopes do not retain the client ID. Require external
+        // sessions to reauthenticate, but leave account access and push cutoffs alone.
+        self.inner.cache.http_auth.retain(|entry| {
+            !matches!(
+                entry.token_scope,
+                Some(crate::auth::TokenScope::External { .. })
+            )
+        });
     }
 }
 

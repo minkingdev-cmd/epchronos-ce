@@ -4,17 +4,13 @@
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
-use crate::{
-    Server,
-    cache::{http_auth::RevocationChange, invalidate::CacheInvalidationBuilder},
-    ipc::PushNotification,
-};
+use crate::{Server, ipc::PushNotification};
 use std::time::Duration;
 use store::{
     IterateParams, Key, LogKey, Subspace, U64_LEN,
     write::{
-        AnyClass, AssignedIds, BatchBuilder, ChangedCollection, LogCollection, QueueNotify,
-        ValueClass, key::DeserializeBigEndian,
+        AnyClass, AssignedIds, BatchBuilder, LogCollection, QueueNotify, ValueClass,
+        key::DeserializeBigEndian,
     },
 };
 use trc::AddContext;
@@ -22,14 +18,11 @@ use types::{
     collection::{ChangeGroup, SyncCollection},
     type_state::{DataType, StateChange},
 };
-use utils::{
-    map::{bitmap::Bitmap, vec_map::VecMap},
-    snowflake::SnowflakeIdGenerator,
-};
+use utils::{map::bitmap::Bitmap, snowflake::SnowflakeIdGenerator};
 
 impl Server {
     pub async fn commit_batch(&self, mut builder: BatchBuilder) -> trc::Result<AssignedIds> {
-        let change = if builder.has_share_notifications() {
+        let change = if builder.has_share_reductions() {
             Some(self.inner.cache.grant_revocations.begin_change().await)
         } else {
             None
@@ -43,7 +36,7 @@ impl Server {
         let queues = builder.queue_notify();
         let changes = builder.changes();
         // A failed batch can still have committed an earlier commit point.
-        if let (Some(changes), Some(change)) = (&changes, change) {
+        if let Some(changes) = &changes {
             self.invalidate_share_grantees(changes, change).await;
         }
         let mut assigned_ids = result?;
@@ -107,26 +100,6 @@ impl Server {
         }
 
         Ok(assigned_ids)
-    }
-
-    async fn invalidate_share_grantees(
-        &self,
-        changes: &VecMap<u32, ChangedCollection>,
-        change: RevocationChange<'_>,
-    ) {
-        let mut acl_changes = CacheInvalidationBuilder::default();
-        for (account_id, _) in changes
-            .iter()
-            .filter(|(_, changed)| changed.share_notification_id.is_some())
-        {
-            self.invalidate_grantee(&mut acl_changes, *account_id).await;
-        }
-        if let Err(err) = self
-            .invalidate_caches_after_write(acl_changes, Some(change))
-            .await
-        {
-            trc::error!(err.caused_by(trc::location!()));
-        }
     }
 
     pub async fn delete_changes(

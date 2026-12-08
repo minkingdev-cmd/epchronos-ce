@@ -551,6 +551,7 @@ pub struct ChangedCollection {
     pub changed_containers: Bitmap<SyncCollection>,
     pub changed_items: Bitmap<SyncCollection>,
     pub share_notification_id: Option<u64>,
+    pub share_reduced: bool,
 }
 
 #[derive(Debug)]
